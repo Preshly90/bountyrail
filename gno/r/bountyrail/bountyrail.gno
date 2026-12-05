@@ -29,9 +29,9 @@
 // height: Gno v1.8.1 exposes no wall-clock API, so Deadline and CreatedAt
 // are block heights (chain/runtime.ChainHeight).
 //
-// Deploy path note: local development uses gno.land/r/bountyrail/bountyrail.
-// The testnet deployment will use the deployer's address namespace,
-// gno.land/r/<g1-address>/bountyrail (see README).
+// Deploy path note: the realm deploys under the owner's address namespace,
+// gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrail (Onyx testnet).
+// Local gnodev loads it at the same module path (see README).
 package bountyrail
 
 import (
