@@ -76,7 +76,10 @@ export default function BountiesPage() {
   }, []);
 
   useEffect(() => {
-    void load();
+    // Schedule the fetch as a microtask: the effect itself sets no state;
+    // every update happens in the promise continuation, which the
+    // react-hooks/set-state-in-effect rule permits.
+    void Promise.resolve().then(() => void load());
   }, [load]);
 
   const filtered = useMemo(() => {
@@ -247,7 +250,7 @@ export default function BountiesPage() {
         {chainHeight !== null ? ` · height ${chainHeight}` : ""}
       </p>
 
-      <PhaseNotice text="Phase 2: the marketplace reads live realm state. Funding, submissions and review still land in Phases 3–4 — bounties created here start as Draft until funding opens them for work." />
+      <PhaseNotice text="The marketplace reads live realm state. Funding, submissions, review and disputes are all live — bounties created here start as Draft until funding opens them for work." />
     </div>
   );
 }

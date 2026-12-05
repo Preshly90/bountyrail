@@ -7,8 +7,13 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
+  AdenaNotInstalledError,
+  AdenaRejectedError,
   GAS_FEE_UGNOT,
   GAS_WANTED,
+  connectWallet,
+  describeWalletFailure,
+  isWalletRejection,
   buildCloseBountyCall,
   buildCreateBountyCall,
   buildFundBountyCall,
@@ -36,6 +41,64 @@ test("gas constants cover the proven usage and the chain minimum price", () => {
   assert.ok(GAS_WANTED >= 6_000_000, "gas wanted must cover the proven release cost with headroom");
   // Chain minimum gas price is 1 ugnot per 1000 gas.
   assert.ok(GAS_FEE_UGNOT >= GAS_WANTED / 1000, "fee must meet the chain minimum");
+});
+
+test("describeWalletFailure maps every known SDK failure type", () => {
+  const known: Array<[string, RegExp]> = [
+    ["CONNECTION_REJECTED", /rejected/i],
+    ["SWITCH_NETWORK_REJECTED", /switch/i],
+    ["ADD_NETWORK_REJECTED", /adding/i],
+    ["TRANSACTION_REJECTED", /rejected/i],
+    ["SIGN_REJECTED", /rejected/i],
+    ["WALLET_LOCKED", /locked/i],
+    ["NOT_CONNECTED", /not connected/i],
+    ["NO_ACCOUNT", /no account/i],
+    ["NETWORK_TIMEOUT", /timed out/i],
+  ];
+  for (const [type, pattern] of known) {
+    assert.match(
+      describeWalletFailure(type, "fallback"),
+      pattern,
+      `${type} should get a specific message, not the fallback`,
+    );
+  }
+  assert.equal(
+    describeWalletFailure("SOME_FUTURE_TYPE", "fallback"),
+    "fallback",
+    "unknown types must fall through to the caller's fallback",
+  );
+  assert.equal(
+    describeWalletFailure(undefined, "fallback"),
+    "fallback",
+  );
+});
+
+test("isWalletRejection flags rejections and lock/not-connected states", () => {
+  assert.equal(isWalletRejection("TRANSACTION_REJECTED"), true);
+  assert.equal(isWalletRejection("SIGN_REJECTED"), true);
+  assert.equal(isWalletRejection("CONNECTION_REJECTED"), true);
+  assert.equal(isWalletRejection("WALLET_LOCKED"), true);
+  assert.equal(isWalletRejection("NOT_CONNECTED"), true);
+  assert.equal(isWalletRejection("UNADDED_NETWORK"), false);
+  assert.equal(isWalletRejection("NETWORK_TIMEOUT"), false);
+  assert.equal(isWalletRejection(undefined), false);
+});
+
+test("AdenaRejectedError keeps its default message and accepts a specific one", () => {
+  assert.equal(
+    new AdenaRejectedError().message,
+    "Transaction rejected in the Adena wallet.",
+  );
+  assert.equal(
+    new AdenaRejectedError("Adena did not connect.").message,
+    "Adena did not connect.",
+  );
+  assert.equal(new AdenaRejectedError().name, "AdenaRejectedError");
+});
+
+test("connectWallet fails fast when no extension is present", async () => {
+  // Node has no window.adena, so this is the no-extension path.
+  await assert.rejects(connectWallet(), AdenaNotInstalledError);
 });
 
 test("buildMsgCall produces a /vm.m_call message matching the gnokey probe", () => {

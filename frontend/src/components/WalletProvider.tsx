@@ -20,14 +20,21 @@ import {
   getSdk,
   isAdenaInstalled,
 } from "../lib/adena";
+import { GNO_CHAIN_ID } from "../lib/config";
 
 export type WalletStatus = "disconnected" | "connecting" | "connected";
+
+export interface WalletError {
+  message: string;
+  /** True only when the fix is installing the extension. */
+  isInstall: boolean;
+}
 
 interface WalletContextValue {
   address: string | null;
   chainId: string | null;
   status: WalletStatus;
-  error: string | null;
+  error: WalletError | null;
   connect: () => Promise<void>;
   disconnect: () => void;
 }
@@ -36,31 +43,94 @@ const WalletContext = createContext<WalletContextValue | null>(null);
 
 const STORAGE_KEY = "bountyrail-wallet-address";
 
+function wrongNetworkMessage(chainId: string): string {
+  return `Adena is now on ${chainId} — switch back to ${GNO_CHAIN_ID} in the extension to keep using BountyRail.`;
+}
+
 export function WalletProvider({ children }: { children: ReactNode }) {
   const [address, setAddress] = useState<string | null>(null);
   const [chainId, setChainId] = useState<string | null>(null);
   const [status, setStatus] = useState<WalletStatus>("disconnected");
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<WalletError | null>(null);
 
   // Silent restore: if the SDK still holds a session, pick the account back
-  // up without popping the extension. Never throws out of the effect.
+  // up without popping the extension. Never throws out of the effect. The
+  // stored address is only a hint — the live account wins, and a stale
+  // stored address is replaced (or cleared when there is no session).
   useEffect(() => {
     if (!isAdenaInstalled()) return;
     try {
       const stored = window.localStorage.getItem(STORAGE_KEY);
-      if (!stored) return;
       getSdk()
         .getAccount()
         .then((res) => {
           if (res.status === "success" && res.data?.address) {
-            setAddress(res.data.address);
+            const addr = res.data.address;
+            if (stored && stored !== addr) {
+              window.localStorage.setItem(STORAGE_KEY, addr);
+            }
+            setAddress(addr);
             setChainId(res.data.chainId);
             setStatus("connected");
+            if (res.data.chainId !== GNO_CHAIN_ID) {
+              setError({
+                message: wrongNetworkMessage(res.data.chainId),
+                isInstall: false,
+              });
+            }
+          } else {
+            window.localStorage.removeItem(STORAGE_KEY);
           }
         })
         .catch(() => undefined);
     } catch {
       // No wallet session to restore.
+    }
+  }, []);
+
+  // Stay in sync when the user changes account or network inside the
+  // extension itself. The SDK (0.1.3) exposes onChangeAccount /
+  // onChangeNetwork on the provider; both are registered once for the
+  // lifetime of this provider. Verified by code inspection against the
+  // SDK types — the first real-browser check must confirm they fire.
+  useEffect(() => {
+    if (!isAdenaInstalled()) return;
+    try {
+      const sdk = getSdk();
+      sdk.onChangeAccount({
+        callback: (addr: string) => {
+          if (!addr) {
+            window.localStorage.removeItem(STORAGE_KEY);
+            setAddress(null);
+            setChainId(null);
+            setStatus("disconnected");
+            setError(null);
+            return;
+          }
+          setAddress(addr);
+          setStatus("connected");
+          window.localStorage.setItem(STORAGE_KEY, addr);
+        },
+      });
+      sdk.onChangeNetwork({
+        callback: (nextChainId: string) => {
+          setChainId(nextChainId);
+          if (nextChainId !== GNO_CHAIN_ID) {
+            setError({
+              message: wrongNetworkMessage(nextChainId),
+              isInstall: false,
+            });
+          } else {
+            setError((prev) =>
+              prev && prev.message.startsWith("Adena is now on ")
+                ? null
+                : prev,
+            );
+          }
+        },
+      });
+    } catch {
+      // Change events are a convenience; connect + actions still work.
     }
   }, []);
 
@@ -77,11 +147,15 @@ export function WalletProvider({ children }: { children: ReactNode }) {
     } catch (err) {
       setStatus("disconnected");
       if (err instanceof AdenaNotInstalledError) {
-        setError(err.message);
+        setError({ message: err.message, isInstall: true });
       } else if (err instanceof AdenaError) {
-        setError(err.message);
+        setError({ message: err.message, isInstall: false });
       } else {
-        setError(err instanceof Error ? err.message : "Could not connect the wallet.");
+        setError({
+          message:
+            err instanceof Error ? err.message : "Could not connect the wallet.",
+          isInstall: false,
+        });
       }
     }
   }, []);
@@ -148,15 +222,17 @@ export function WalletConnect() {
       </button>
       {error && (
         <span className="max-w-64 text-right text-xs text-amber-300">
-          {error}{" "}
-          <a
-            href="https://adena.app/"
-            target="_blank"
-            rel="noreferrer"
-            className="underline"
-          >
-            Get Adena
-          </a>
+          {error.message}{" "}
+          {error.isInstall && (
+            <a
+              href="https://adena.app/"
+              target="_blank"
+              rel="noreferrer"
+              className="underline"
+            >
+              Get Adena
+            </a>
+          )}
         </span>
       )}
     </span>

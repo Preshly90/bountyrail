@@ -34,16 +34,29 @@ export const UGNOT_PER_GNOT = 1_000_000;
 export const GAS_WANTED = 8_000_000;
 export const GAS_FEE_UGNOT = 8_000;
 
-// gnoweb (realm browser) and the tx indexer. GnoScan is NOT cited anywhere:
-// gnoscan.com is a parked domain and no official explorer URL is published.
+// gnoweb (realm browser). GnoScan is NOT cited anywhere: gnoscan.com is
+// a parked domain and no official explorer URL is published. Tx lookups
+// go through the public RPC (see txRpcUrl below), not the indexer
+// GraphQL root — the indexer has no per-tx page to link to.
 export const GNOWEB_URL =
   process.env.NEXT_PUBLIC_GNOWEB_URL ?? "https://latest.testnets.gno.land";
-export const TX_INDEXER_URL =
-  process.env.NEXT_PUBLIC_TX_INDEXER_URL ??
-  "https://indexer.onyx.testnets.gno.land/graphql";
 
 /** Public gnoweb URL for the realm, e.g. https://latest.testnets.gno.land/r/bountyrail/bountyrail */
 export function realmWebUrl(realmPath: string = REALM_PATH): string {
   const withoutPrefix = realmPath.replace(/^gno\.land\//, "");
   return `${GNOWEB_URL.replace(/\/$/, "")}/${withoutPrefix}`;
+}
+
+/**
+ * Per-transaction lookup on the public RPC: GET /tx?hash=0x<HEX> returns
+ * the tx's height, result and raw bytes as JSON. Verified live against
+ * local gnodev (Phase 7) and documented at docs.gno.land (the URI
+ * transport accepts a 0x-prefixed hex hash). This is the link the tx
+ * boxes use — the tx-indexer GraphQL root is not a per-tx surface, and
+ * no gnoweb /tx/<hash> page route is published, so neither is cited.
+ * The broadcast hash the Adena SDK returns is uppercase hex.
+ */
+export function txRpcUrl(hash: string): string {
+  const hex = hash.startsWith("0x") ? hash.slice(2) : hash;
+  return `${GNO_RPC_URL.replace(/\/$/, "")}/tx?hash=0x${hex}`;
 }

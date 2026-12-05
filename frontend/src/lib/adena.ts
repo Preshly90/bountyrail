@@ -37,10 +37,51 @@ export class AdenaNotInstalledError extends Error {
 }
 
 export class AdenaRejectedError extends Error {
-  constructor() {
-    super("Transaction rejected in the Adena wallet.");
+  constructor(message = "Transaction rejected in the Adena wallet.") {
+    super(message);
     this.name = "AdenaRejectedError";
   }
+}
+
+/**
+ * Human-readable messages for the Adena SDK's WalletResponse `type`
+ * values (WalletResponseType in @adena-wallet/sdk 0.1.3). Anything not
+ * listed falls through to the caller's fallback — never invent a reason
+ * for a failure type we have not seen.
+ */
+const WALLET_FAILURE_MESSAGES: Record<string, string> = {
+  CONNECTION_REJECTED:
+    "Connection request was rejected in Adena — approve the connection in the extension and try again.",
+  SWITCH_NETWORK_REJECTED:
+    "Network switch was rejected in Adena — approve the switch and try again.",
+  ADD_NETWORK_REJECTED:
+    "Adding the network was rejected in Adena — approve it and try again.",
+  TRANSACTION_REJECTED: "Transaction rejected in the Adena wallet.",
+  SIGN_REJECTED: "Signature request was rejected in Adena.",
+  WALLET_LOCKED:
+    "Adena wallet is locked — unlock it in the extension and try again.",
+  NOT_CONNECTED: "Adena is not connected — connect the wallet first.",
+  NO_ACCOUNT: "Adena returned no account — unlock the wallet and try again.",
+  NETWORK_TIMEOUT:
+    "Adena timed out talking to the network — check the connection and try again.",
+};
+
+export function describeWalletFailure(
+  type: string | undefined,
+  fallback: string,
+): string {
+  if (type && WALLET_FAILURE_MESSAGES[type]) return WALLET_FAILURE_MESSAGES[type];
+  return fallback;
+}
+
+/** True for failure types the user can resolve by acting in the extension. */
+export function isWalletRejection(type: string | undefined): boolean {
+  return (
+    !!type &&
+    (type.endsWith("_REJECTED") ||
+      type === "WALLET_LOCKED" ||
+      type === "NOT_CONNECTED")
+  );
 }
 
 export class AdenaError extends Error {
@@ -69,15 +110,33 @@ export interface WalletAccount {
   chainId: string;
 }
 
-/** Connect the Adena extension and return the active account. */
+/**
+ * Connect the Adena extension and return the active account.
+ *
+ * SDK quirk (verified in @adena-wallet/sdk 0.1.3 source): `connectWallet()`
+ * swallows a rejected connection — its internal `connect()` catches the
+ * error and only logs it — so a rejection resolves instead of throwing.
+ * The connection is therefore verified explicitly with `isConnected()`
+ * before trusting `getAccount()`. Without that check a rejected connect
+ * surfaced as a misleading "could not return an account" error.
+ */
 export async function connectWallet(): Promise<WalletAccount> {
   if (!isAdenaInstalled()) throw new AdenaNotInstalledError();
   const s = getSdk();
   await s.connectWallet();
+  const connected = await s.isConnected().catch(() => null);
+  if (connected?.status !== "success" || !connected.data) {
+    throw new AdenaRejectedError(
+      "Adena did not connect — the request may have been rejected, or the wallet may be locked. Approve the connection in the extension and try again.",
+    );
+  }
   const res = await s.getAccount();
   if (res.status !== "success" || !res.data?.address) {
     throw new AdenaError(
-      `Adena could not return an account: ${res.message || res.type}`,
+      describeWalletFailure(
+        res.type,
+        `Adena could not return an account: ${res.message || res.type}`,
+      ),
     );
   }
   return { address: res.data.address, chainId: res.data.chainId };
@@ -86,7 +145,22 @@ export async function connectWallet(): Promise<WalletAccount> {
 /** Switch the wallet to the configured chain, adding it first if needed. */
 export async function ensureNetwork(): Promise<void> {
   const s = getSdk();
-  const net = await s.getNetwork();
+  let net;
+  try {
+    net = await s.getNetwork();
+  } catch (err) {
+    throw new AdenaError(
+      `Adena could not report its network: ${err instanceof Error ? err.message : String(err)} — unlock the wallet and try again.`,
+    );
+  }
+  if (net.status !== "success") {
+    throw new AdenaError(
+      describeWalletFailure(
+        net.type,
+        `Adena could not report its network: ${net.message || net.type}`,
+      ),
+    );
+  }
   const current = net.data?.chainId;
   if (current === GNO_CHAIN_ID) return;
   const switched = await s.switchNetwork({ chainId: GNO_CHAIN_ID });
@@ -98,21 +172,30 @@ export async function ensureNetwork(): Promise<void> {
         GNO_CHAIN_ID === "onyx-1" ? "Gno Onyx Testnet" : "Gno Local Dev",
       rpcUrl: GNO_RPC_URL,
     });
-    if (added.status !== "success") {
+    if (added.status !== "success" && added.type !== "NETWORK_ALREADY_EXISTS") {
       throw new AdenaError(
-        `Could not add network ${GNO_CHAIN_ID} to Adena: ${added.message || added.type}`,
+        describeWalletFailure(
+          added.type,
+          `Could not add network ${GNO_CHAIN_ID} to Adena: ${added.message || added.type}`,
+        ),
       );
     }
     const retry = await s.switchNetwork({ chainId: GNO_CHAIN_ID });
     if (retry.status !== "success") {
       throw new AdenaError(
-        `Could not switch Adena to ${GNO_CHAIN_ID}: ${retry.message || retry.type}`,
+        describeWalletFailure(
+          retry.type,
+          `Could not switch Adena to ${GNO_CHAIN_ID}: ${retry.message || retry.type}`,
+        ),
       );
     }
     return;
   }
   throw new AdenaError(
-    `Adena is on ${current ?? "an unknown network"}; switch it to ${GNO_CHAIN_ID} to use BountyRail.`,
+    describeWalletFailure(
+      switched.type,
+      `Adena is on ${current ?? "an unknown network"}; switch it to ${GNO_CHAIN_ID} to use BountyRail.`,
+    ),
   );
 }
 
@@ -360,9 +443,17 @@ export async function callRealm(
     broadcastType: BroadcastType.COMMIT,
   });
   if (res.status !== "success" || !res.data?.hash) {
-    if (res.type === "TRANSACTION_REJECTED") throw new AdenaRejectedError();
+    if (
+      res.type === "TRANSACTION_REJECTED" ||
+      res.type === "SIGN_REJECTED"
+    ) {
+      throw new AdenaRejectedError();
+    }
     throw new AdenaError(
-      `Adena could not send the transaction: ${res.message || res.type}`,
+      describeWalletFailure(
+        res.type,
+        `Adena could not send the transaction: ${res.message || res.type}`,
+      ),
     );
   }
   // COMMIT returns check_tx / deliver_tx: a realm panic surfaces here even

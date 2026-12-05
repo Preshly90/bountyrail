@@ -3,6 +3,7 @@ import { Geist, Geist_Mono } from "next/font/google";
 import Link from "next/link";
 import "./globals.css";
 import { WalletConnect, WalletProvider } from "../src/components/WalletProvider";
+import { GNO_CHAIN_ID } from "../src/lib/config";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -25,6 +26,7 @@ const NAV = [
   { href: "/bounties/new", label: "Create bounty" },
   { href: "/dashboard", label: "Dashboard" },
   { href: "/escrow", label: "Escrow" },
+  { href: "/activity", label: "Activity" },
 ];
 
 export default function RootLayout({ children }: LayoutProps<"/">) {
@@ -51,7 +53,9 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
                 </Link>
               ))}
               <span className="ml-2 hidden rounded-full border border-emerald-400/40 bg-emerald-400/10 px-2.5 py-1 text-xs font-medium text-emerald-300 sm:inline">
-                Phase 2 — realm-connected
+                {GNO_CHAIN_ID === "onyx-1"
+                  ? "Gno.land · Onyx testnet"
+                  : `Gno.land · ${GNO_CHAIN_ID}`}
               </span>
               <span className="ml-2">
                 <WalletConnect />

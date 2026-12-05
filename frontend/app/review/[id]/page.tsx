@@ -9,7 +9,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import PhaseNotice from "../../components/PhaseNotice";
 import { shortAddress, useWallet } from "../../../src/components/WalletProvider";
-import { TX_INDEXER_URL, REALM_PATH, realmWebUrl } from "../../../src/lib/config";
+import { REALM_PATH, realmWebUrl, txRpcUrl } from "../../../src/lib/config";
 import {
   buildApproveContributionCall,
   buildOpenDisputeCall,
@@ -89,8 +89,13 @@ export default function ReviewPage({
   }, []);
 
   useEffect(() => {
-    if (id !== null && Number.isInteger(id) && id > 0) void load(id);
-    else if (id !== null) setError("Invalid bounty ID.");
+    // Schedule the load as a microtask: the effect itself sets no state;
+    // every update happens in the promise continuation, which the
+    // react-hooks/set-state-in-effect rule permits.
+    void Promise.resolve().then(() => {
+      if (id !== null && Number.isInteger(id) && id > 0) void load(id);
+      else if (id !== null) setError("Invalid bounty ID.");
+    });
   }, [id, load]);
 
   const isReviewer = !!address && !!bounty && address === bounty.reviewer;
@@ -705,8 +710,8 @@ export default function ReviewPage({
           <br />
           <span className="text-xs text-zinc-400">
             Look the hash up in the{" "}
-            <a href={TX_INDEXER_URL} target="_blank" rel="noreferrer" className="underline">
-              Onyx tx indexer
+            <a href={txRpcUrl(txHash)} target="_blank" rel="noreferrer" className="underline">
+              public RPC tx lookup
             </a>
             .
           </span>

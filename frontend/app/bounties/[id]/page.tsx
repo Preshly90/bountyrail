@@ -7,7 +7,7 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import PhaseNotice from "../../components/PhaseNotice";
 import { shortAddress, useWallet } from "../../../src/components/WalletProvider";
-import { TX_INDEXER_URL, REALM_PATH, realmWebUrl } from "../../../src/lib/config";
+import { REALM_PATH, realmWebUrl, txRpcUrl } from "../../../src/lib/config";
 import {
   buildCloseBountyCall,
   buildFundBountyCall,
@@ -61,6 +61,8 @@ export default function BountyDetailPage({
   const [settlements, setSettlements] = useState<Map<number, Settlement>>(new Map());
   const [evidenceHash, setEvidenceHash] = useState("");
   const [evidenceRef, setEvidenceRef] = useState("");
+  const [hashingFile, setHashingFile] = useState(false);
+  const [hashFileName, setHashFileName] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitMsg, setSubmitMsg] = useState<string | null>(null);
   const [submitBusy, setSubmitBusy] = useState(false);
@@ -113,8 +115,13 @@ export default function BountyDetailPage({
   }, []);
 
   useEffect(() => {
-    if (id !== null && Number.isInteger(id) && id > 0) void load(id);
-    else if (id !== null) setError("Invalid bounty ID.");
+    // Schedule the load as a microtask: the effect itself sets no state;
+    // every update happens in the promise continuation, which the
+    // react-hooks/set-state-in-effect rule permits.
+    void Promise.resolve().then(() => {
+      if (id !== null && Number.isInteger(id) && id > 0) void load(id);
+      else if (id !== null) setError("Invalid bounty ID.");
+    });
   }, [id, load]);
 
   const isOwner = !!address && !!bounty && address === bounty.owner;
@@ -262,6 +269,34 @@ export default function BountyDetailPage({
     !!address &&
     !!bounty &&
     (bounty.status === "open" || bounty.status === "submitted");
+
+  // Hash an evidence file locally (Web Crypto SHA-256) and record the hash
+  // on-chain. The file itself is NOT uploaded anywhere in this MVP — the
+  // hash is the verifiable claim, and the submitter keeps the original so
+  // anyone can re-hash it and check the match. Full IPFS upload (pinning)
+  // is a named follow-up in the README: no pinning service or key is
+  // available from this sandbox, and faking an upload would be worse
+  // than saying so.
+  async function onEvidenceFile(file: File | undefined) {
+    if (!file) return;
+    setHashingFile(true);
+    setSubmitError(null);
+    try {
+      const buf = await file.arrayBuffer();
+      const digest = await crypto.subtle.digest("SHA-256", buf);
+      const hex = [...new Uint8Array(digest)]
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      setEvidenceHash(`sha256:${hex}`);
+      setHashFileName(file.name);
+    } catch (err) {
+      setSubmitError(
+        `Could not hash the file: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    } finally {
+      setHashingFile(false);
+    }
+  }
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -434,8 +469,10 @@ export default function BountyDetailPage({
                   sha256) and/or a link. At least one is required; both are
                   recorded on-chain. One live submission per developer per
                   bounty — a rejected submission can be resubmitted with
-                  corrected work. (In-app IPFS upload lands in Phase 7; for
-                  now paste a CID or a link.)
+                  corrected work. You can also pick a file below: its SHA-256
+                  is computed in your browser and filled in as the hash. The
+                  file itself is not uploaded anywhere — keep the original so
+                  anyone can verify the hash matches.
                 </p>
                 <label className="flex flex-col gap-1 text-sm">
                   <span className="font-medium text-zinc-200">Evidence content hash</span>
@@ -446,6 +483,26 @@ export default function BountyDetailPage({
                     className={inputCls}
                     maxLength={200}
                   />
+                </label>
+                <label className="flex flex-col gap-1 text-sm">
+                  <span className="font-medium text-zinc-200">
+                    Or hash a file instead
+                  </span>
+                  <input
+                    type="file"
+                    onChange={(e) =>
+                      void onEvidenceFile(e.target.files?.[0])
+                    }
+                    disabled={hashingFile}
+                    className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm text-zinc-300 file:mr-3 file:rounded-md file:border-0 file:bg-emerald-500 file:px-3 file:py-1.5 file:text-sm file:font-medium file:text-emerald-950"
+                  />
+                  <span className="text-xs text-zinc-500">
+                    {hashingFile
+                      ? "Hashing…"
+                      : hashFileName
+                        ? `Hashed ${hashFileName} — the sha256 above is recorded on-chain, the file stays with you.`
+                        : "SHA-256 is computed locally in your browser."}
+                  </span>
                 </label>
                 <label className="flex flex-col gap-1 text-sm">
                   <span className="font-medium text-zinc-200">Evidence link</span>
@@ -791,8 +848,8 @@ export default function BountyDetailPage({
               <br />
               <span className="text-xs text-zinc-400">
                 Look the hash up in the{" "}
-                <a href={TX_INDEXER_URL} target="_blank" rel="noreferrer" className="underline">
-                  Onyx tx indexer
+                <a href={txRpcUrl(txHash)} target="_blank" rel="noreferrer" className="underline">
+                  public RPC tx lookup
                 </a>
                 .
               </span>

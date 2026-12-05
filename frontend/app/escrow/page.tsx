@@ -152,7 +152,7 @@ export default function EscrowPage() {
         </>
       )}
 
-      <PhaseNotice text="Phase 3: escrow accounting is live — funded rewards are held by the realm and release exactly once to an approved submission. Disputes land in Phase 4." />
+      <PhaseNotice text="Escrow accounting is live — funded rewards are held by the realm and release exactly once to an approved submission. Disputes are live too: a rejected submission can be disputed, which locks the bounty until the owner resolves it." />
     </div>
   );
 }

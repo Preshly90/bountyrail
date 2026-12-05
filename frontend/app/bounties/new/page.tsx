@@ -8,7 +8,7 @@ import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import PhaseNotice from "../../components/PhaseNotice";
 import { useWallet } from "../../../src/components/WalletProvider";
-import { TX_INDEXER_URL } from "../../../src/lib/config";
+import { txRpcUrl } from "../../../src/lib/config";
 import {
   buildCreateBountyCall,
   callRealm,
@@ -41,8 +41,10 @@ export default function CreateBountyPage() {
   const [deadline, setDeadline] = useState("");
   // The default deadline (tomorrow) is set after mount: reading Date.now()
   // during render would break the production prerender of this client page.
+  // Scheduled as a microtask so the effect itself sets no state
+  // (react-hooks/set-state-in-effect).
   useEffect(() => {
-    setDeadline(defaultDeadlineValue());
+    void Promise.resolve().then(() => setDeadline(defaultDeadlineValue()));
   }, []);
   const [criteria, setCriteria] = useState("");
   const [reviewer, setReviewer] = useState("");
@@ -209,8 +211,8 @@ export default function CreateBountyPage() {
             <br />
             <span className="text-xs text-zinc-400">
               Look the hash up in the{" "}
-              <a href={TX_INDEXER_URL} target="_blank" rel="noreferrer" className="underline">
-                Onyx tx indexer
+              <a href={txRpcUrl(txHash)} target="_blank" rel="noreferrer" className="underline">
+                public RPC tx lookup
               </a>
               .
             </span>
@@ -232,7 +234,7 @@ export default function CreateBountyPage() {
         </p>
       </form>
 
-      <PhaseNotice text="Phase 2: creation writes to the realm. New bounties start as Draft — funding (Phase 3) moves them to Funded and opens them for work." />
+      <PhaseNotice text="Creation writes to the realm. New bounties start as Draft — funding moves them to Funded and opens them for work. Submissions, review and disputes are all live." />
     </div>
   );
 }

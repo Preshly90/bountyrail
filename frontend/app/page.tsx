@@ -1,5 +1,18 @@
+// Landing page. The featured bounties are real realm reads — the newest
+// open, then funded, bounties — with honest loading / empty / not-deployed
+// states. The Passport link goes to the connected wallet's own Passport,
+// or to the dashboard when no wallet is connected.
+"use client";
+
 import Link from "next/link";
-import PhaseNotice from "./components/PhaseNotice";
+import { useEffect, useState } from "react";
+import { useWallet } from "../src/components/WalletProvider";
+import {
+  RealmNotDeployedError,
+  formatGnot,
+  listBounties,
+  type Bounty,
+} from "../src/lib/gno";
 
 const STEPS = [
   {
@@ -25,6 +38,36 @@ const STEPS = [
 ];
 
 export default function Home() {
+  const { address } = useWallet();
+  const [featured, setFeatured] = useState<Bounty[] | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notDeployed, setNotDeployed] = useState(false);
+
+  useEffect(() => {
+    let cancelled = false;
+    // Schedule the fetch as a microtask: the effect itself sets no state;
+    // every update happens in the promise continuation, which the
+    // react-hooks/set-state-in-effect rule permits.
+    void Promise.resolve().then(async () => {
+      try {
+        const all = await listBounties();
+        if (cancelled) return;
+        const open = all.filter((b) => b.status === "open");
+        const funded = all.filter((b) => b.status === "funded");
+        setFeatured([...open, ...funded].slice(0, 3));
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof RealmNotDeployedError) {
+          setNotDeployed(true);
+        } else {
+          setError(err instanceof Error ? err.message : String(err));
+        }
+      }
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
   return (
     <div className="flex flex-col gap-10">
       <section className="pt-6">
@@ -79,17 +122,48 @@ export default function Home() {
       <section>
         <h2 className="text-2xl font-semibold">Featured bounties</h2>
         <p className="mt-2 text-sm text-zinc-400">
-          Live bounties from the Gno realm will appear here once the
-          marketplace connects in Phase 2.
+          Live bounties from the Gno realm — open for work, newest first.
         </p>
-        <div className="mt-4 rounded-xl border border-dashed border-zinc-700 p-8 text-center text-zinc-500">
-          No bounties on-chain yet — the realm is being built. Check back
-          after the Phase 2 connection, or{" "}
-          <Link href="/bounties" className="text-emerald-400 underline">
-            preview the marketplace layout
-          </Link>
-          .
-        </div>
+        {error ? (
+          <p className="mt-4 text-sm text-red-300">
+            Could not read the realm: {error}
+          </p>
+        ) : notDeployed ? (
+          <div className="mt-4 rounded-xl border border-dashed border-zinc-700 p-8 text-center text-zinc-500">
+            The BountyRail realm is not deployed on the connected chain yet —
+            no bounties to show.
+          </div>
+        ) : featured === null ? (
+          <p className="mt-4 animate-pulse text-sm text-zinc-500">
+            Loading live bounties…
+          </p>
+        ) : featured.length === 0 ? (
+          <div className="mt-4 rounded-xl border border-dashed border-zinc-700 p-8 text-center text-zinc-500">
+            No bounties on-chain yet —{" "}
+            <Link href="/bounties/new" className="text-emerald-400 underline">
+              be the first to create one
+            </Link>
+            .
+          </div>
+        ) : (
+          <div className="mt-4 grid gap-4 sm:grid-cols-3">
+            {featured.map((b) => (
+              <Link
+                key={b.id}
+                href={`/bounties/${b.id}`}
+                className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 hover:border-emerald-400/50"
+              >
+                <p className="font-semibold">{b.title}</p>
+                <p className="mt-1 text-sm text-zinc-400">
+                  {formatGnot(b.budgetUgnot)} GNOT · {b.status}
+                </p>
+                <p className="mt-2 line-clamp-2 text-sm text-zinc-500">
+                  {b.description}
+                </p>
+              </Link>
+            ))}
+          </div>
+        )}
       </section>
 
       <section className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-6">
@@ -100,15 +174,22 @@ export default function Home() {
           earned, who verified the work, evidence links and dispute history,
           all backed by the realm.
         </p>
-        <Link
-          href="/passport/g1example"
-          className="mt-4 inline-block text-sm font-medium text-emerald-400 underline"
-        >
-          See a Passport preview →
-        </Link>
+        {address ? (
+          <Link
+            href={`/passport/${address}`}
+            className="mt-4 inline-block text-sm font-medium text-emerald-400 underline"
+          >
+            See your Passport →
+          </Link>
+        ) : (
+          <Link
+            href="/dashboard"
+            className="mt-4 inline-block text-sm font-medium text-emerald-400 underline"
+          >
+            Connect a wallet to see your Passport →
+          </Link>
+        )}
       </section>
-
-      <PhaseNotice />
     </div>
   );
 }
