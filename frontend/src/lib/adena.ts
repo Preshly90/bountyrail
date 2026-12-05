@@ -113,37 +113,45 @@ export interface WalletAccount {
 /**
  * Connect the Adena extension and return the active account.
  *
- * SDK quirk (verified in @adena-wallet/sdk 0.1.3 source): `connectWallet()`
- * swallows a rejected connection — its internal `connect()` catches the
- * error and only logs it — so a rejection resolves instead of throwing.
- * The connection is therefore verified explicitly with `isConnected()`
- * before trusting `getAccount()`. Without that check a rejected connect
- * surfaced as a misleading "could not return an account" error.
+ * Two SDK quirks shape this (verified in @adena-wallet/sdk 0.1.3 source):
+ * - `connectWallet()` swallows a rejected connection — its internal
+ *   `connect()` catches the error and only logs it — so a rejection
+ *   resolves instead of throwing.
+ * - `isConnected()` is NOT a usable check for the Adena provider:
+ *   `AdenaWalletProvider.isConnected()` is a stub that always returns
+ *   UNSUPPORTED_TYPE/failure, so it can never report success even after
+ *   the extension approves the connection. That was the real bug behind
+ *   "connected inside Adena but not showing on the site": the approval
+ *   succeeded and Adena recorded the site, but our `isConnected()` gate
+ *   always failed and we threw AdenaRejectedError anyway.
+ * `getAccount()` is the real proof instead: the extension only returns
+ * an address when the site is connected. It is retried briefly because
+ * on a slow phone the extension can record the approval a beat after
+ * `addEstablish` resolves.
  */
 export async function connectWallet(): Promise<WalletAccount> {
   if (!isAdenaInstalled()) throw new AdenaNotInstalledError();
   const s = getSdk();
   await s.connectWallet();
-  const connected = await s.isConnected().catch(() => null);
-  if (connected?.status !== "success" || !connected.data) {
-    // Surface the SDK's own failure reason instead of a generic message:
-    // WALLET_LOCKED vs CONNECTION_REJECTED vs NOT_CONNECTED point at
-    // different fixes (unlock the extension, approve the popup, or
-    // check the extension has a wallet at all), and the generic text
-    // hides which one it is. Unknown types fall through to the fallback.
+  let res: Awaited<ReturnType<typeof s.getAccount>> | null = null;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    try {
+      res = await s.getAccount();
+    } catch {
+      // getAccount() throws "not connect wallet" when the connection
+      // state never reached CONNECTED (rejected / popup dismissed /
+      // locked) — a retry cannot fix that, so stop.
+      res = null;
+      break;
+    }
+    if (res.status === "success" && res.data?.address) break;
+    if (attempt < 2) await new Promise((r) => setTimeout(r, 300));
+  }
+  if (res?.status !== "success" || !res.data?.address) {
     throw new AdenaRejectedError(
       describeWalletFailure(
-        connected?.type,
+        res?.type,
         "Adena did not connect — the request may have been rejected, or the wallet may be locked. Approve the connection in the extension and try again.",
-      ),
-    );
-  }
-  const res = await s.getAccount();
-  if (res.status !== "success" || !res.data?.address) {
-    throw new AdenaError(
-      describeWalletFailure(
-        res.type,
-        `Adena could not return an account: ${res.message || res.type}`,
       ),
     );
   }
