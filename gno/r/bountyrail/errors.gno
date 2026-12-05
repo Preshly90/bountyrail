@@ -1,6 +1,6 @@
 // Realm error values. Crossing functions panic with these; tests assert on
 // the internal helpers that return them.
-package bountyrail
+package bountyrailv2
 
 import "errors"
 

@@ -4,7 +4,7 @@
 // a live cur for the payment guard (testing.SetRealm controls what
 // cur.Previous() yields). Deadlines are block heights; the test machine's
 // height is near zero, so 2000000 is safely in the future.
-package bountyrail
+package bountyrailv2
 
 import (
 	"strings"
@@ -479,7 +479,7 @@ func TestRefundBounty(cur realm, t *testing.T) {
 	if err := fundBounty(owner, id, exactFunding()); err != nil {
 		t.Fatalf("fund failed: %v", err)
 	}
-	testing.IssueCoins(chain.PackageAddress("gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrail"), exactFunding())
+	testing.IssueCoins(chain.PackageAddress("gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2"), exactFunding())
 	rb := banker.NewReadonlyBanker()
 	ownerBefore := rb.GetCoin(owner, "ugnot")
 	// refundBounty reads the caller from cur.Previous(), so it must run
@@ -496,7 +496,7 @@ func TestRefundBounty(cur realm, t *testing.T) {
 	if rb.GetCoin(owner, "ugnot") != ownerBefore+1000000 {
 		t.Fatalf("owner was not refunded exactly the budget")
 	}
-	if rb.GetCoin(chain.PackageAddress("gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrail"), "ugnot") != 0 {
+	if rb.GetCoin(chain.PackageAddress("gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2"), "ugnot") != 0 {
 		t.Fatalf("realm still holds escrow after refund")
 	}
 	b := GetBounty(id)
@@ -554,7 +554,7 @@ func TestRefundBountyRefusals(cur realm, t *testing.T) {
 	// Approved submission blocks a refund: the developer must be paid.
 	id2 := mustCreate(t, owner)
 	_ = mustSubmitApproved(t, id2)
-	testing.IssueCoins(chain.PackageAddress("gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrail"), exactFunding())
+	testing.IssueCoins(chain.PackageAddress("gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2"), exactFunding())
 	func(cur realm) {
 		rerr = refundBounty(cur, id2)
 	}(cross(cur))

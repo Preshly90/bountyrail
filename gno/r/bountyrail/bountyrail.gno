@@ -30,9 +30,9 @@
 // are block heights (chain/runtime.ChainHeight).
 //
 // Deploy path note: the realm deploys under the owner's address namespace,
-// gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrail (Onyx testnet).
+// gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2 (Onyx testnet).
 // Local gnodev loads it at the same module path (see README).
-package bountyrail
+package bountyrailv2
 
 import (
 	"strconv"

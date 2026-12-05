@@ -5,7 +5,7 @@ Status: **DEPLOYED to Onyx 2026-12-05 ~22:26 WAT.** Deploy tx
 (hex `07BBA796C405AE39DE5B062991A5B3A669131ABB5018327C316FF7091A0C8531`),
 height **1,651,406**, gas used **113,908,725** / wanted 125,000,000,
 `success:true`. Realm:
-`gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrail`
+`gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2`
 (GetBountyCount = 0 at deploy, verified via the frontend's own lib).
 The deployer's key was deleted from the keybase immediately after the
 broadcast. The realm is proven on local gnodev (Phases 1–8) and is now

@@ -10,12 +10,15 @@ export const GNO_RPC_URL =
 export const GNO_CHAIN_ID =
   process.env.NEXT_PUBLIC_GNO_CHAIN_ID ?? "onyx-1";
 
-// Production realm path (deployed to Onyx 2026-12-05 ~22:26 WAT, tx
-// B7unlsQFrjneWwYpkaWzpmkTGrtQGDJ8MW/3CRoMhTE=, height 1,651,406).
+// Production realm path. Redeployed 2026-12-05 ~23:59 WAT as
+// `bountyrailv2` (tx 2nbz96bDZ5PXazwb9flr0hz9dPg+ek2QWLIp4MR4BHs=,
+// height 1,652,964) with the post-deploy review fixes — the original
+// `bountyrail` realm is immutable, and the Gno package name must match
+// the path's last element, so the fixed realm lives at a new path.
 // Local development can override it with NEXT_PUBLIC_REALM_PATH.
 export const REALM_PATH =
   process.env.NEXT_PUBLIC_REALM_PATH ??
-  "gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrail";
+  "gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2";
 
 // Gno.land's smallest unit: 1 GNOT = 1_000_000 ugnot.
 export const UGNOT_PER_GNOT = 1_000_000;
