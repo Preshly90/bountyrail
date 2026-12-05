@@ -63,7 +63,7 @@ func mustSubmitApproved(t *testing.T, id int) int {
 	if err != nil {
 		t.Fatalf("submitContribution failed: %v", err)
 	}
-	if err := approveContribution(reviewer, sid); err != nil {
+	if err := approveContribution(reviewer, sid, "meets all acceptance criteria"); err != nil {
 		t.Fatalf("approveContribution failed: %v", err)
 	}
 	return sid
@@ -161,14 +161,14 @@ func TestApproveRejectAuthorization(t *testing.T) {
 	if err != nil {
 		t.Fatalf("submit failed: %v", err)
 	}
-	if err := approveContribution(other, sid); err != errNotReviewer {
+	if err := approveContribution(other, sid, ""); err != errNotReviewer {
 		t.Fatalf("approve by non-reviewer: expected errNotReviewer, got %v", err)
 	}
 	if err := rejectContribution(other, sid, "no"); err != errNotReviewer {
 		t.Fatalf("reject by non-reviewer: expected errNotReviewer, got %v", err)
 	}
 	// Reviewer approves; bounty moves to Approved, submission to approved.
-	if err := approveContribution(reviewer, sid); err != nil {
+	if err := approveContribution(reviewer, sid, "good work"); err != nil {
 		t.Fatalf("reviewer approve failed: %v", err)
 	}
 	if s := GetSubmission(sid); s.Status != SubApproved {
@@ -178,7 +178,7 @@ func TestApproveRejectAuthorization(t *testing.T) {
 		t.Fatalf("expected bounty approved, got %s", b.Status)
 	}
 	// A second approval of the same submission is refused.
-	if err := approveContribution(reviewer, sid); err != errBadStatus {
+	if err := approveContribution(reviewer, sid, "again"); err != errBadStatus {
 		t.Fatalf("double approve: expected errBadStatus, got %v", err)
 	}
 }
@@ -554,5 +554,129 @@ func TestCloseRefusesFundedBounty(t *testing.T) {
 	}
 	if b := GetBounty(id2); b.Status != StatusClosed {
 		t.Fatalf("expected Closed, got %s", b.Status)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Phase 4 — submissions, review, decision history
+// ---------------------------------------------------------------------------
+
+func TestDuplicateSubmissionRule(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	// First submission from dev is fine.
+	if _, err := submitContribution(dev, id, "bafyone", "https://example.com/pr/1"); err != nil {
+		t.Fatalf("first submit failed: %v", err)
+	}
+	// A second live submission from the same developer is refused.
+	if _, err := submitContribution(dev, id, "bafytwo", "https://example.com/pr/2"); err != errDuplicateSubmission {
+		t.Fatalf("duplicate submit: expected errDuplicateSubmission, got %v", err)
+	}
+	// A different developer is unaffected.
+	if _, err := submitContribution(other, id, "bafythree", "https://example.com/pr/3"); err != nil {
+		t.Fatalf("second developer submit failed: %v", err)
+	}
+	// Once the first submission is rejected (decided), the same
+	// developer may submit corrected work.
+	if err := rejectContribution(reviewer, 1, "needs a README"); err != nil {
+		t.Fatalf("reject failed: %v", err)
+	}
+	if _, err := submitContribution(dev, id, "bafyfour", "https://example.com/pr/4"); err != nil {
+		t.Fatalf("resubmit after rejection failed: %v", err)
+	}
+}
+
+func TestApproveWithReason(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid, err := submitContribution(dev, id, "bafyexample", "https://example.com/pr/1")
+	if err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	if err := approveContribution(reviewer, sid, "meets all acceptance criteria"); err != nil {
+		t.Fatalf("approve failed: %v", err)
+	}
+	s := GetSubmission(sid)
+	if s.Status != SubApproved || s.Reason != "meets all acceptance criteria" {
+		t.Fatalf("approval reason not recorded: %+v", s)
+	}
+	if s.DecidedAt == 0 {
+		t.Fatalf("approval must record a decision height")
+	}
+	// An overlong approval reason is refused and changes nothing.
+	id2 := mustCreate(t, owner)
+	fundAndOpen(t, id2)
+	sid2, err := submitContribution(dev, id2, "bafyexample", "https://example.com/pr/2")
+	if err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	long := ""
+	for i := 0; i < 1001; i++ {
+		long += "x"
+	}
+	if err := approveContribution(reviewer, sid2, long); err != errInputTooLong {
+		t.Fatalf("overlong reason: expected errInputTooLong, got %v", err)
+	}
+	if s := GetSubmission(sid2); s.Status != SubPending {
+		t.Fatalf("refused approval changed the submission: %+v", s)
+	}
+}
+
+// TestSecondApprovalRefused: single-winner MVP — once one submission is
+// approved the bounty is decided, so a second pending submission cannot
+// be approved (its approval would flip the bounty state back).
+func TestSecondApprovalRefused(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid1, err := submitContribution(dev, id, "bafyone", "https://example.com/pr/1")
+	if err != nil {
+		t.Fatalf("submit 1 failed: %v", err)
+	}
+	sid2, err := submitContribution(other, id, "bafytwo", "https://example.com/pr/2")
+	if err != nil {
+		t.Fatalf("submit 2 failed: %v", err)
+	}
+	if err := approveContribution(reviewer, sid1, "winner"); err != nil {
+		t.Fatalf("first approve failed: %v", err)
+	}
+	if err := approveContribution(reviewer, sid2, "also good"); err != errBadStatus {
+		t.Fatalf("second approve: expected errBadStatus, got %v", err)
+	}
+	if s := GetSubmission(sid2); s.Status != SubPending {
+		t.Fatalf("refused approval changed the second submission: %+v", s)
+	}
+	// The second submission can still be rejected: the reviewer may
+	// close out the losing submissions with a recorded reason.
+	if err := rejectContribution(reviewer, sid2, "another submission won"); err != nil {
+		t.Fatalf("reject after decision failed: %v", err)
+	}
+}
+
+// TestReleaseBlockedWhenDisputed proves the Phase 6 seam: once a bounty
+// is Disputed, its approved submission cannot be paid. Disputes do not
+// exist yet (Phase 6), so the test seeds the Disputed status directly —
+// the seam is the release check itself, which must name the dispute.
+func TestReleaseBlockedWhenDisputed(cur realm, t *testing.T) {
+	resetState()
+	testing.SetRealm(testing.NewUserRealm(owner))
+	sid := mustSubmitApproved(t, mustCreate(t, owner))
+	testing.IssueCoins(cur.Address(), exactFunding())
+	b := bounties[0]
+	b.Status = StatusDisputed
+	rb := banker.NewReadonlyBanker()
+	devBefore := rb.GetCoin(dev, "ugnot")
+	if err := releaseReward(cur, sid); err != errDisputed {
+		t.Fatalf("release on disputed bounty: expected errDisputed, got %v", err)
+	}
+	if rb.GetCoin(dev, "ugnot") != devBefore {
+		t.Fatalf("disputed release moved funds to the developer")
+	}
+	// Clearing the dispute (what Phase 6 resolution does) unblocks it.
+	b.Status = StatusApproved
+	if err := releaseReward(cur, sid); err != nil {
+		t.Fatalf("release after dispute cleared failed: %v", err)
 	}
 }

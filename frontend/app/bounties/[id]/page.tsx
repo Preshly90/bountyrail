@@ -12,6 +12,7 @@ import {
   buildCloseBountyCall,
   buildFundBountyCall,
   buildOpenBountyCall,
+  buildSubmitContributionCall,
   buildUpdateBountyCall,
   callRealm,
   ensureNetwork,
@@ -23,8 +24,12 @@ import {
   formatGnot,
   getBounty,
   getChainInfo,
+  getSettlement,
+  listSubmissionsForBounty,
   pollUntil,
   type Bounty,
+  type Settlement,
+  type Submission,
 } from "../../../src/lib/gno";
 
 function toDatetimeLocal(d: Date): string {
@@ -47,6 +52,15 @@ export default function BountyDetailPage({
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+
+  // Submission form + submissions list.
+  const [submissions, setSubmissions] = useState<Submission[]>([]);
+  const [settlements, setSettlements] = useState<Map<number, Settlement>>(new Map());
+  const [evidenceHash, setEvidenceHash] = useState("");
+  const [evidenceRef, setEvidenceRef] = useState("");
+  const [submitError, setSubmitError] = useState<string | null>(null);
+  const [submitMsg, setSubmitMsg] = useState<string | null>(null);
+  const [submitBusy, setSubmitBusy] = useState(false);
 
   // Update form state (prefilled once the bounty loads).
   const [title, setTitle] = useState("");
@@ -77,6 +91,17 @@ export default function BountyDetailPage({
         setChainHeight(info.height);
         setDeadline(toDatetimeLocal(dateFromDeadlineHeight(b.deadlineHeight, info.height, bt)));
       }
+      // Submissions + their settlements (decision history).
+      const subs = await listSubmissionsForBounty(bountyId).catch(() => []);
+      setSubmissions(subs);
+      const settled = new Map<number, Settlement>();
+      for (const s of subs) {
+        if (s.status === "approved") {
+          const st = await getSettlement(s.id).catch(() => null);
+          if (st) settled.set(s.id, st);
+        }
+      }
+      setSettlements(settled);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
     }
@@ -228,6 +253,56 @@ export default function BountyDetailPage({
     }
   }
 
+  const canSubmit =
+    !!address &&
+    !!bounty &&
+    (bounty.status === "open" || bounty.status === "submitted");
+
+  async function onSubmit(e: React.FormEvent) {
+    e.preventDefault();
+    if (!bounty || !address || id === null) return;
+    const hash = evidenceHash.trim();
+    const ref = evidenceRef.trim();
+    if (!hash && !ref) {
+      return setSubmitError("Provide an evidence content hash, a link, or both.");
+    }
+    if (hash.length > 200) {
+      return setSubmitError("Evidence hash must be at most 200 characters.");
+    }
+    if (ref.length > 500) {
+      return setSubmitError("Evidence link must be at most 500 characters.");
+    }
+    setSubmitError(null);
+    setSubmitMsg(null);
+    setSubmitBusy(true);
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildSubmitContributionCall(address, {
+          bountyId: id,
+          evidenceHash: hash,
+          evidenceRef: ref,
+        }),
+      );
+      setTxHash(result.hash);
+      setSubmitMsg("Submission sent — waiting for the realm to record it…");
+      const updated = await pollUntil(
+        () => listSubmissionsForBounty(id),
+        (subs) =>
+          subs.some((s) => s.developer === address && s.status === "pending"),
+        { timeoutMs: 45_000, intervalMs: 2_000 },
+      );
+      setSubmissions(updated);
+      setSubmitMsg("Submission confirmed on-chain.");
+      setEvidenceHash("");
+      setEvidenceRef("");
+    } catch (err) {
+      setSubmitError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSubmitBusy(false);
+    }
+  }
+
   const inputCls =
     "rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 outline-none placeholder:text-zinc-500 focus:border-emerald-500";
 
@@ -347,12 +422,186 @@ export default function BountyDetailPage({
           </div>
           <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
             <h2 className="font-semibold">Submit work</h2>
-            <p className="mt-2 text-sm text-zinc-400">
-              Submission with an evidence link or content hash opens in Phase
-              4.
-            </p>
+            {canSubmit ? (
+              <form onSubmit={onSubmit} className="mt-3 flex flex-col gap-3">
+                <p className="text-sm text-zinc-400">
+                  Submit your work with an evidence content hash (IPFS CID or
+                  sha256) and/or a link. At least one is required; both are
+                  recorded on-chain. One live submission per developer per
+                  bounty — a rejected submission can be resubmitted with
+                  corrected work. (In-app IPFS upload lands in Phase 7; for
+                  now paste a CID or a link.)
+                </p>
+                <label className="flex flex-col gap-1 text-sm">
+                  <span className="font-medium text-zinc-200">Evidence content hash</span>
+                  <input
+                    value={evidenceHash}
+                    onChange={(e) => setEvidenceHash(e.target.value)}
+                    placeholder="bafy… or sha256 hex"
+                    className={inputCls}
+                    maxLength={200}
+                  />
+                </label>
+                <label className="flex flex-col gap-1 text-sm">
+                  <span className="font-medium text-zinc-200">Evidence link</span>
+                  <input
+                    value={evidenceRef}
+                    onChange={(e) => setEvidenceRef(e.target.value)}
+                    placeholder="https://… (pull request, repo, demo)"
+                    className={inputCls}
+                    maxLength={500}
+                  />
+                </label>
+                <button
+                  type="submit"
+                  disabled={submitBusy}
+                  className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
+                >
+                  {submitBusy ? "Working…" : "Submit work on-chain"}
+                </button>
+                {submitError && (
+                  <div className="rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-3 text-sm text-red-200">
+                    {submitError}
+                  </div>
+                )}
+                {submitMsg && (
+                  <div className="rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-3 text-sm text-zinc-300">
+                    {submitMsg}
+                  </div>
+                )}
+              </form>
+            ) : (
+              <p className="mt-2 text-sm text-zinc-400">
+                {!address
+                  ? "Connect a wallet (Adena) to submit work on this bounty."
+                  : bounty.status === "open" || bounty.status === "submitted"
+                    ? "This bounty is not accepting submissions right now."
+                    : `This bounty is ${bounty.status} and is not open for submissions.`}
+              </p>
+            )}
           </div>
         </div>
+      </div>
+
+      {/* Submissions & decision history — read from the realm. */}
+      <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="font-semibold">Submissions &amp; decisions</h2>
+          <Link
+            href={`/review/${bounty.id}`}
+            className="text-sm text-emerald-400 underline"
+          >
+            Review submissions →
+          </Link>
+        </div>
+        {submissions.length === 0 ? (
+          <p className="mt-2 text-sm text-zinc-400">
+            No submissions yet. When a developer submits work, it appears
+            here with its evidence, status and the reviewer&apos;s decision.
+          </p>
+        ) : (
+          <ul className="mt-3 flex flex-col gap-3">
+            {submissions.map((s) => {
+              const st = settlements.get(s.id);
+              const createdDate =
+                chainHeight !== null
+                  ? dateFromDeadlineHeight(s.createdHeight, chainHeight, blockTime)
+                  : null;
+              const decidedDate =
+                chainHeight !== null && s.decidedHeight > 0
+                  ? dateFromDeadlineHeight(s.decidedHeight, chainHeight, blockTime)
+                  : null;
+              return (
+                <li
+                  key={s.id}
+                  className="rounded-lg border border-zinc-800 bg-zinc-900 p-4 text-sm"
+                >
+                  <div className="flex flex-wrap items-baseline justify-between gap-2">
+                    <span className="font-medium text-zinc-200">
+                      Submission #{s.id} ·{" "}
+                      <span className="font-mono" title={s.developer}>
+                        {shortAddress(s.developer)}
+                      </span>
+                    </span>
+                    <span
+                      className={
+                        s.status === "approved"
+                          ? "font-medium text-emerald-400"
+                          : s.status === "rejected"
+                            ? "font-medium text-red-300"
+                            : s.status === "disputed"
+                              ? "font-medium text-amber-300"
+                              : "font-medium text-zinc-300"
+                      }
+                    >
+                      {s.status}
+                    </span>
+                  </div>
+                  <dl className="mt-2 flex flex-col gap-1 text-zinc-400">
+                    {s.evidenceHash && (
+                      <div>
+                        <dt className="inline text-zinc-500">Evidence hash: </dt>
+                        <dd className="inline break-all font-mono text-xs text-zinc-300">
+                          {s.evidenceHash}
+                        </dd>
+                      </div>
+                    )}
+                    {s.evidenceRef && (
+                      <div>
+                        <dt className="inline text-zinc-500">Evidence: </dt>
+                        <dd className="inline break-all">
+                          {s.evidenceRef.startsWith("http") ? (
+                            <a
+                              href={s.evidenceRef}
+                              target="_blank"
+                              rel="noreferrer"
+                              className="text-emerald-400 underline"
+                            >
+                              {s.evidenceRef}
+                            </a>
+                          ) : (
+                            <span className="text-zinc-300">{s.evidenceRef}</span>
+                          )}
+                        </dd>
+                      </div>
+                    )}
+                    <div>
+                      <dt className="inline text-zinc-500">Submitted: </dt>
+                      <dd className="inline text-zinc-300">
+                        block {s.createdHeight}
+                        {createdDate ? ` · ${createdDate.toLocaleString()}` : ""}
+                      </dd>
+                    </div>
+                    {s.decidedHeight > 0 && (
+                      <div>
+                        <dt className="inline text-zinc-500">Decided: </dt>
+                        <dd className="inline text-zinc-300">
+                          block {s.decidedHeight}
+                          {decidedDate ? ` · ${decidedDate.toLocaleString()}` : ""}
+                        </dd>
+                      </div>
+                    )}
+                    {s.reason && (
+                      <div>
+                        <dt className="inline text-zinc-500">Reviewer reason: </dt>
+                        <dd className="inline text-zinc-300">{s.reason}</dd>
+                      </div>
+                    )}
+                    {st && (
+                      <div>
+                        <dt className="inline text-zinc-500">Settlement: </dt>
+                        <dd className="inline font-medium text-emerald-300">
+                          {formatGnot(st.amountUgnot)} GNOT paid to{" "}
+                          {shortAddress(st.recipient)} at block {st.paidHeight}
+                        </dd>
+                      </div>
+                    )}
+                  </dl>
+                </li>
+              );
+            })}
+          </ul>
+        )}
       </div>
 
       {/* Owner actions */}
@@ -504,7 +753,7 @@ export default function BountyDetailPage({
         </a>
       </p>
 
-      <PhaseNotice text="Phase 3: funding and escrow are live — the owner funds the full budget (held in escrow by the realm), opens the bounty, and the reward releases once to an approved submission. Submissions and review land in Phase 4." />
+      <PhaseNotice text="Phase 4: submissions and review are live — developers submit work with an evidence hash or link (one live submission per developer per bounty), the authorized reviewer approves or rejects with a recorded reason, and an approved reward releases exactly once from the review page. Disputes land in Phase 6; a disputed bounty cannot pay out." />
     </div>
   );
 }

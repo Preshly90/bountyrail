@@ -1,9 +1,10 @@
 // Package bountyrail is the BountyRail contribution marketplace realm.
 //
 // Phase 3 implements funding verification, escrow accounting and
-// one-time settlement (blueprint §5, §9). Submission review logic lands
-// in Phase 4; the Contribution Passport settles in Phase 5; disputes in
-// Phase 6.
+// one-time settlement (blueprint §5, §9). Phase 4 implements submission
+// review: one live submission per developer per bounty, approve/reject
+// with a recorded reason, and the Phase 6 dispute seam on release.
+// The Contribution Passport settles in Phase 5; disputes in Phase 6.
 //
 // Funding verification follows the documented Gno pattern
 // (docs/resources/effective-gno.md "Verifying inbound Coin payments" and
@@ -189,6 +190,21 @@ func hasPendingSubmission(bountyID int) bool {
 	return false
 }
 
+// hasLiveSubmissionBy reports whether a developer already has a submission
+// on this bounty that is still undecided (pending) or contested
+// (disputed). A rejected submission is decided: the developer may submit
+// again with corrected work. An approved submission ends the bounty for
+// everyone (the bounty leaves Open/Submitted), so it cannot collide.
+func hasLiveSubmissionBy(bountyID int, developer address) bool {
+	for _, s := range submissions {
+		if s.BountyID == bountyID && s.Developer == developer &&
+			(s.Status == SubPending || s.Status == SubDisputed) {
+			return true
+		}
+	}
+	return false
+}
+
 func createBounty(caller address, title, description, skills string, budget, deadline int64, criteria string, reviewer address) (int, error) {
 	if strings.TrimSpace(title) == "" {
 		return 0, errEmptyTitle
@@ -299,6 +315,13 @@ func submitContribution(caller address, bountyID int, evidenceHash, evidenceRef 
 	if len(evidenceHash) > 200 || len(evidenceRef) > 500 {
 		return 0, errInputTooLong
 	}
+	// One live submission per developer per bounty (blueprint §9:
+	// "duplicate actions" are rejected). A rejected submission is
+	// decided, so the same developer may submit corrected work after a
+	// rejection; other developers are unaffected.
+	if hasLiveSubmissionBy(bountyID, caller) {
+		return 0, errDuplicateSubmission
+	}
 	id := len(submissions) + 1
 	s := &Submission{
 		ID:           id,
@@ -318,7 +341,7 @@ func submitContribution(caller address, bountyID int, evidenceHash, evidenceRef 
 	return id, nil
 }
 
-func approveContribution(caller address, submissionID int) error {
+func approveContribution(caller address, submissionID int, reason string) error {
 	s, err := findSubmission(submissionID)
 	if err != nil {
 		return err
@@ -336,7 +359,18 @@ func approveContribution(caller address, submissionID int) error {
 	if b.Status == StatusDisputed {
 		return errDisputed
 	}
+	// Single-winner MVP (blueprint §5): approval is only valid while the
+	// bounty is still undecided (Submitted). Once one submission is
+	// approved — or the bounty is Paid/Closed — no further approval may
+	// flip its state back.
+	if b.Status != StatusSubmitted {
+		return errBadStatus
+	}
+	if len(reason) > 1000 {
+		return errInputTooLong
+	}
 	s.Status = SubApproved
+	s.Reason = reason
 	s.DecidedAt = now()
 	b.Status = StatusApproved
 	// Settlement (escrow release) happens in Phase 3 via ReleaseReward;
@@ -446,6 +480,16 @@ func releaseReward(cur realm, submissionID int) error {
 	if err != nil {
 		return err
 	}
+	// Phase 6 seam (dispute lock): a disputed bounty must never pay
+	// out. Phase 6 will set the bounty status to Disputed when a
+	// dispute is opened; this check then blocks the release
+	// automatically — no release path may bypass it. It is checked
+	// before the Approved check so it can actually fire: a disputed
+	// bounty is not Approved, but the refusal must name the dispute,
+	// not a generic bad status.
+	if b.Status == StatusDisputed {
+		return errDisputed
+	}
 	if b.Status != StatusApproved {
 		return errBadStatus
 	}
@@ -545,9 +589,10 @@ func SubmitContribution(cur realm, bountyID int, evidenceHash, evidenceRef strin
 }
 
 // ApproveContribution lets the authorized reviewer approve a pending
-// submission. Approval alone does not pay; settlement is a separate step.
-func ApproveContribution(cur realm, submissionID int) {
-	if err := approveContribution(cur.Previous().Address(), submissionID); err != nil {
+// submission with a reason. Approval alone does not pay; settlement is a
+// separate step.
+func ApproveContribution(cur realm, submissionID int, reason string) {
+	if err := approveContribution(cur.Previous().Address(), submissionID, reason); err != nil {
 		panic(err)
 	}
 }

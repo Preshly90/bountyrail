@@ -525,6 +525,16 @@ export async function listSubmissions(
   return out.sort((a, b) => b.id - a.id);
 }
 
+/** Submissions for one bounty, newest first (filtered client-side). */
+export async function listSubmissionsForBounty(
+  bountyId: number,
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Submission[]> {
+  const all = await listSubmissions(rpcUrl, realmPath);
+  return all.filter((s) => s.bountyId === bountyId);
+}
+
 // ---------------------------------------------------------------------------
 // Chain info + block-height deadlines
 // ---------------------------------------------------------------------------

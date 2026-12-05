@@ -1,47 +1,511 @@
+// Submission review — reviewer-only decisions, recorded on-chain.
+// The authorized reviewer approves or rejects each pending submission
+// with a reason; an approved reward is released exactly once from this
+// page (ReleaseReward pays only the approved developer, so anyone may
+// trigger it). A disputed bounty cannot pay out (Phase 6 seam).
+"use client";
+
+import Link from "next/link";
+import { useCallback, useEffect, useState } from "react";
 import PhaseNotice from "../../components/PhaseNotice";
+import { shortAddress, useWallet } from "../../../src/components/WalletProvider";
+import { TX_INDEXER_URL, REALM_PATH, realmWebUrl } from "../../../src/lib/config";
+import {
+  buildApproveContributionCall,
+  buildRejectContributionCall,
+  buildReleaseRewardCall,
+  callRealm,
+  ensureNetwork,
+} from "../../../src/lib/adena";
+import {
+  dateFromDeadlineHeight,
+  estimateBlockTimeSeconds,
+  formatGnot,
+  getBounty,
+  getChainInfo,
+  getSettlement,
+  listSubmissionsForBounty,
+  pollUntil,
+  type Bounty,
+  type Settlement,
+  type Submission,
+} from "../../../src/lib/gno";
 
-// Phase 1 stub: renders on demand; the realm-backed version lands in Phase 4.
-export const instant = false;
-
-export default async function ReviewPage({
+export default function ReviewPage({
   params,
-}: PageProps<"/review/[id]">) {
-  const { id } = await params;
+}: {
+  params: Promise<{ id: string }>;
+}) {
+  const { address, status: walletStatus } = useWallet();
+  const [id, setId] = useState<number | null>(null);
+  const [bounty, setBounty] = useState<Bounty | null>(null);
+  const [submissions, setSubmissions] = useState<Submission[]>([]);
+  const [settlements, setSettlements] = useState<Map<number, Settlement>>(new Map());
+  const [error, setError] = useState<string | null>(null);
+  const [chainHeight, setChainHeight] = useState<number | null>(null);
+  const [blockTime, setBlockTime] = useState(3.4);
+  const [reasons, setReasons] = useState<Record<number, string>>({});
+  const [actionError, setActionError] = useState<string | null>(null);
+  const [actionMsg, setActionMsg] = useState<string | null>(null);
+  const [txHash, setTxHash] = useState<string | null>(null);
+  const [busyId, setBusyId] = useState<number | null>(null);
+
+  useEffect(() => {
+    void params.then((p) => setId(Number(p.id)));
+  }, [params]);
+
+  const load = useCallback(async (bountyId: number) => {
+    setError(null);
+    try {
+      const [b, info, bt] = await Promise.all([
+        getBounty(bountyId),
+        getChainInfo().catch(() => null),
+        estimateBlockTimeSeconds(),
+      ]);
+      setBounty(b);
+      setBlockTime(bt);
+      if (info) setChainHeight(info.height);
+      const subs = await listSubmissionsForBounty(bountyId).catch(() => []);
+      setSubmissions(subs);
+      const settled = new Map<number, Settlement>();
+      for (const s of subs) {
+        if (s.status === "approved") {
+          const st = await getSettlement(s.id).catch(() => null);
+          if (st) settled.set(s.id, st);
+        }
+      }
+      setSettlements(settled);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  useEffect(() => {
+    if (id !== null && Number.isInteger(id) && id > 0) void load(id);
+    else if (id !== null) setError("Invalid bounty ID.");
+  }, [id, load]);
+
+  const isReviewer = !!address && !!bounty && address === bounty.reviewer;
+  const isDisputed = bounty?.status === "disputed";
+
+  function setReason(submissionId: number, value: string) {
+    setReasons((prev) => ({ ...prev, [submissionId]: value }));
+  }
+
+  async function refreshAfter(
+    action: string,
+    check: (subs: Submission[]) => boolean,
+  ) {
+    if (id === null) return;
+    setActionMsg(`${action} sent — waiting for the realm to record it…`);
+    try {
+      const updated = await pollUntil(() => listSubmissionsForBounty(id), check, {
+        timeoutMs: 45_000,
+        intervalMs: 2_000,
+      });
+      setSubmissions(updated);
+      // Refresh settlements too: a release may have landed.
+      const settled = new Map<number, Settlement>();
+      for (const s of updated) {
+        if (s.status === "approved") {
+          const st = await getSettlement(s.id).catch(() => null);
+          if (st) settled.set(s.id, st);
+        }
+      }
+      setSettlements(settled);
+      const b = await getBounty(id).catch(() => null);
+      if (b) setBounty(b);
+      setActionMsg(`${action} confirmed on-chain.`);
+    } catch {
+      setActionMsg(`${action} sent — the page may need a refresh to show it.`);
+      void load(id);
+    }
+  }
+
+  async function onApprove(submission: Submission) {
+    if (!bounty || !address || id === null) return;
+    const reason = (reasons[submission.id] ?? "").trim();
+    if (reason.length > 1000) {
+      return setActionError("Reason must be at most 1000 characters.");
+    }
+    setActionError(null);
+    setActionMsg(null);
+    setTxHash(null);
+    setBusyId(submission.id);
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildApproveContributionCall(address, submission.id, reason),
+      );
+      setTxHash(result.hash);
+      await refreshAfter("Approve", (subs) =>
+        subs.some((s) => s.id === submission.id && s.status === "approved"),
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function onReject(submission: Submission) {
+    if (!bounty || !address || id === null) return;
+    const reason = (reasons[submission.id] ?? "").trim();
+    if (!reason) {
+      return setActionError("A reason is required to reject a submission.");
+    }
+    if (reason.length > 1000) {
+      return setActionError("Reason must be at most 1000 characters.");
+    }
+    setActionError(null);
+    setActionMsg(null);
+    setTxHash(null);
+    setBusyId(submission.id);
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildRejectContributionCall(address, submission.id, reason),
+      );
+      setTxHash(result.hash);
+      await refreshAfter("Reject", (subs) =>
+        subs.some((s) => s.id === submission.id && s.status === "rejected"),
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function onRelease(submission: Submission) {
+    if (!bounty || !address || id === null) return;
+    if (
+      !window.confirm(
+        `Release ${formatGnot(bounty.budgetUgnot)} GNOT to ${shortAddress(submission.developer)} ` +
+          `for submission #${submission.id}? The escrow pays exactly once — a second release is refused on-chain.`,
+      )
+    )
+      return;
+    setActionError(null);
+    setActionMsg(null);
+    setTxHash(null);
+    setBusyId(submission.id);
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildReleaseRewardCall(address, submission.id),
+      );
+      setTxHash(result.hash);
+      await refreshAfter("Release", (subs) =>
+        subs.some((s) => s.id === submission.id && s.status === "approved"),
+      );
+      // refreshAfter reloads settlements; confirm the settlement exists.
+      const st = await getSettlement(submission.id).catch(() => null);
+      if (st) {
+        setSettlements((prev) => new Map(prev).set(submission.id, st));
+        setActionMsg(
+          `Reward released: ${formatGnot(st.amountUgnot)} GNOT paid to ${shortAddress(st.recipient)} at block ${st.paidHeight}.`,
+        );
+      }
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  const inputCls =
+    "rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 outline-none placeholder:text-zinc-500 focus:border-emerald-500";
+
+  if (error) {
+    return (
+      <div className="flex flex-col gap-6">
+        <Link href="/bounties" className="text-sm text-emerald-400 underline">
+          ← Back to marketplace
+        </Link>
+        <div className="rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-3 text-sm text-red-200">
+          Could not load this bounty: {error}
+        </div>
+      </div>
+    );
+  }
+
+  if (!bounty) {
+    return (
+      <div className="flex flex-col gap-6">
+        <Link href="/bounties" className="text-sm text-emerald-400 underline">
+          ← Back to marketplace
+        </Link>
+        <div className="animate-pulse rounded-xl border border-zinc-800 bg-zinc-900/60 p-8">
+          <div className="h-6 w-2/3 rounded bg-zinc-800" />
+          <div className="mt-4 h-4 w-full rounded bg-zinc-800" />
+        </div>
+      </div>
+    );
+  }
+
   return (
     <div className="flex flex-col gap-6">
       <div>
-        <h1 className="text-3xl font-bold">Review submissions</h1>
-        <p className="mt-1 font-mono text-sm text-zinc-400 break-all">
-          Bounty {id}
-        </p>
-        <p className="mt-2 max-w-2xl text-zinc-400">
-          Reviewer-only view: inspect evidence, approve or reject with a
-          reason, and see dispute status. Only the bounty&apos;s authorized
-          reviewer can decide.
-        </p>
-      </div>
-
-      <div className="rounded-xl border border-dashed border-zinc-700 p-8 text-center text-sm text-zinc-500">
-        No submissions yet. The review flow — ApproveContribution /
-        RejectContribution with authorization enforced — lands in Phase 4.
-      </div>
-
-      <div className="flex gap-3">
-        <button
-          disabled
-          className="cursor-not-allowed rounded-lg bg-zinc-700 px-5 py-2.5 text-sm font-medium text-zinc-400"
+        <Link
+          href={`/bounties/${bounty.id}`}
+          className="text-sm text-emerald-400 underline"
         >
-          Approve — Phase 4
-        </button>
-        <button
-          disabled
-          className="cursor-not-allowed rounded-lg border border-zinc-700 px-5 py-2.5 text-sm font-medium text-zinc-400"
-        >
-          Reject — Phase 4
-        </button>
+          ← Back to bounty #{bounty.id}
+        </Link>
+        <h1 className="mt-2 text-3xl font-bold">Review submissions</h1>
+        <p className="mt-1 text-zinc-400">
+          {bounty.title}{" "}
+          <span className="font-mono text-sm text-zinc-500">
+            #{bounty.id} · {bounty.status} · {formatGnot(bounty.budgetUgnot)} GNOT
+          </span>
+        </p>
+        <p className="mt-1 text-sm text-zinc-500">
+          Reviewer:{" "}
+          <span className="font-mono" title={bounty.reviewer}>
+            {shortAddress(bounty.reviewer)}
+          </span>
+          {isReviewer
+            ? " — that is you."
+            : " — only this address can approve or reject."}
+        </p>
       </div>
 
-      <PhaseNotice />
+      {isDisputed && (
+        <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
+          This bounty is disputed — settlement is locked until the dispute is
+          resolved. No reward can be released while the dispute is open.
+        </div>
+      )}
+
+      {walletStatus !== "connected" && (
+        <div className="rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-3 text-sm text-zinc-300">
+          Connect a wallet (Adena) to review. Submissions below are read-only
+          until then.
+        </div>
+      )}
+
+      {submissions.length === 0 ? (
+        <div className="rounded-xl border border-dashed border-zinc-700 p-8 text-center text-sm text-zinc-500">
+          No submissions yet. When a developer submits work, it appears here
+          for review.
+        </div>
+      ) : (
+        <ul className="flex flex-col gap-4">
+          {submissions.map((s) => {
+            const st = settlements.get(s.id);
+            const createdDate =
+              chainHeight !== null
+                ? dateFromDeadlineHeight(s.createdHeight, chainHeight, blockTime)
+                : null;
+            const decidedDate =
+              chainHeight !== null && s.decidedHeight > 0
+                ? dateFromDeadlineHeight(s.decidedHeight, chainHeight, blockTime)
+                : null;
+            const canDecide =
+              isReviewer && s.status === "pending" && !isDisputed;
+            return (
+              <li
+                key={s.id}
+                className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5"
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <span className="font-medium text-zinc-200">
+                    Submission #{s.id} ·{" "}
+                    <span className="font-mono" title={s.developer}>
+                      {shortAddress(s.developer)}
+                    </span>
+                  </span>
+                  <span
+                    className={
+                      s.status === "approved"
+                        ? "font-medium text-emerald-400"
+                        : s.status === "rejected"
+                          ? "font-medium text-red-300"
+                          : s.status === "disputed"
+                            ? "font-medium text-amber-300"
+                            : "font-medium text-zinc-300"
+                    }
+                  >
+                    {s.status}
+                  </span>
+                </div>
+
+                <dl className="mt-2 flex flex-col gap-1 text-sm text-zinc-400">
+                  {s.evidenceHash && (
+                    <div>
+                      <dt className="inline text-zinc-500">Evidence hash: </dt>
+                      <dd className="inline break-all font-mono text-xs text-zinc-300">
+                        {s.evidenceHash}
+                      </dd>
+                    </div>
+                  )}
+                  {s.evidenceRef && (
+                    <div>
+                      <dt className="inline text-zinc-500">Evidence: </dt>
+                      <dd className="inline break-all">
+                        {s.evidenceRef.startsWith("http") ? (
+                          <a
+                            href={s.evidenceRef}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-emerald-400 underline"
+                          >
+                            {s.evidenceRef}
+                          </a>
+                        ) : (
+                          <span className="text-zinc-300">{s.evidenceRef}</span>
+                        )}
+                      </dd>
+                    </div>
+                  )}
+                  <div>
+                    <dt className="inline text-zinc-500">Submitted: </dt>
+                    <dd className="inline text-zinc-300">
+                      block {s.createdHeight}
+                      {createdDate ? ` · ${createdDate.toLocaleString()}` : ""}
+                    </dd>
+                  </div>
+                  {s.decidedHeight > 0 && (
+                    <div>
+                      <dt className="inline text-zinc-500">Decided: </dt>
+                      <dd className="inline text-zinc-300">
+                        block {s.decidedHeight}
+                        {decidedDate ? ` · ${decidedDate.toLocaleString()}` : ""}
+                      </dd>
+                    </div>
+                  )}
+                  {s.reason && (
+                    <div>
+                      <dt className="inline text-zinc-500">Reviewer reason: </dt>
+                      <dd className="inline text-zinc-300">{s.reason}</dd>
+                    </div>
+                  )}
+                  {st && (
+                    <div>
+                      <dt className="inline text-zinc-500">Settlement: </dt>
+                      <dd className="inline font-medium text-emerald-300">
+                        {formatGnot(st.amountUgnot)} GNOT paid to{" "}
+                        {shortAddress(st.recipient)} at block {st.paidHeight}
+                      </dd>
+                    </div>
+                  )}
+                </dl>
+
+                {canDecide && (
+                  <div className="mt-4 flex flex-col gap-3">
+                    <label className="flex flex-col gap-1 text-sm">
+                      <span className="font-medium text-zinc-200">
+                        Decision reason
+                      </span>
+                      <input
+                        value={reasons[s.id] ?? ""}
+                        onChange={(e) => setReason(s.id, e.target.value)}
+                        placeholder="Why this work is accepted or not (required to reject)"
+                        className={inputCls}
+                        maxLength={1000}
+                      />
+                    </label>
+                    <div className="flex flex-wrap gap-3">
+                      <button
+                        type="button"
+                        onClick={() => void onApprove(s)}
+                        disabled={busyId !== null}
+                        className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
+                      >
+                        {busyId === s.id ? "Working…" : "Approve"}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => void onReject(s)}
+                        disabled={busyId !== null}
+                        className="rounded-lg border border-red-400/50 px-5 py-2.5 font-medium text-red-300 hover:bg-red-400/10 disabled:opacity-60"
+                      >
+                        {busyId === s.id ? "Working…" : "Reject"}
+                      </button>
+                    </div>
+                    <p className="text-xs text-zinc-500">
+                      Approval alone never pays — the reward is released
+                      separately, exactly once, after approval.
+                    </p>
+                  </div>
+                )}
+
+                {s.status === "approved" && !st && (
+                  <div className="mt-4 flex flex-col gap-2 rounded-lg border border-emerald-400/30 bg-emerald-400/5 px-4 py-3">
+                    <p className="text-sm text-zinc-300">
+                      Approved and awaiting release. Anyone connected may
+                      trigger the release — the escrow can only pay the
+                      approved developer, {shortAddress(s.developer)}.
+                    </p>
+                    <div>
+                      <button
+                        type="button"
+                        onClick={() => void onRelease(s)}
+                        disabled={
+                          busyId !== null ||
+                          walletStatus !== "connected" ||
+                          isDisputed
+                        }
+                        className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
+                      >
+                        {busyId === s.id
+                          ? "Working…"
+                          : `Release ${formatGnot(bounty.budgetUgnot)} GNOT`}
+                      </button>
+                      {isDisputed && (
+                        <p className="mt-2 text-xs text-amber-300">
+                          Release is locked while the bounty is disputed.
+                        </p>
+                      )}
+                    </div>
+                  </div>
+                )}
+
+                {s.status === "approved" && st && (
+                  <p className="mt-4 text-sm text-emerald-300">
+                    Settled — {formatGnot(st.amountUgnot)} GNOT paid at block{" "}
+                    {st.paidHeight}. A second release is refused on-chain.
+                  </p>
+                )}
+              </li>
+            );
+          })}
+        </ul>
+      )}
+
+      {actionError && (
+        <div className="rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-3 text-sm text-red-200">
+          {actionError}
+        </div>
+      )}
+      {actionMsg && (
+        <div className="rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-3 text-sm text-zinc-300">
+          {actionMsg}
+        </div>
+      )}
+      {txHash && (
+        <div className="rounded-lg border border-emerald-400/40 bg-emerald-400/10 px-4 py-3 text-sm text-emerald-200">
+          Transaction sent: <code className="break-all font-mono">{txHash}</code>
+          <br />
+          <span className="text-xs text-zinc-400">
+            Look the hash up in the{" "}
+            <a href={TX_INDEXER_URL} target="_blank" rel="noreferrer" className="underline">
+              Onyx tx indexer
+            </a>
+            .
+          </span>
+        </div>
+      )}
+
+      <p className="text-xs text-zinc-500">
+        Live realm state ·{" "}
+        <a href={realmWebUrl()} target="_blank" rel="noreferrer" className="font-mono text-emerald-400 underline">
+          {REALM_PATH}
+        </a>
+      </p>
+
+      <PhaseNotice text="Phase 4: review is live — the authorized reviewer approves or rejects with a recorded reason, and an approved reward releases exactly once from this page. Rejection never pays and never releases escrow. Disputes land in Phase 6; a disputed bounty cannot pay out." />
     </div>
   );
 }

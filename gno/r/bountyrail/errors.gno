@@ -19,6 +19,7 @@ var (
 	errPendingSubmission = errors.New("a submission is still pending")
 	errNotOpen           = errors.New("bounty is not open for submissions")
 	errNoEvidence        = errors.New("an evidence hash or reference is required")
+	errDuplicateSubmission = errors.New("developer already has a live submission for this bounty")
 	errDisputed          = errors.New("bounty is disputed; settlement is locked")
 	// Phase 3 funding / escrow errors.
 	errNotEOA       = errors.New("funding must be sent directly by an EOA (maketx call)")

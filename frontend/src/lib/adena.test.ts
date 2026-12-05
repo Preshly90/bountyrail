@@ -16,6 +16,9 @@ import {
   buildOpenBountyCall,
   buildRefundBountyCall,
   buildReleaseRewardCall,
+  buildRejectContributionCall,
+  buildApproveContributionCall,
+  buildSubmitContributionCall,
   buildUpdateBountyCall,
 } from "./adena";
 
@@ -132,5 +135,33 @@ test("buildRefundBountyCall matches the realm's RefundBounty signature", () => {
   const v = msg.value as unknown as Record<string, unknown>;
   assert.equal(v.func, "RefundBounty");
   assert.deepEqual(v.args, ["2"]);
+  assert.equal(v.send, "");
+});
+
+test("buildSubmitContributionCall matches the realm's SubmitContribution signature", () => {
+  const msg = buildSubmitContributionCall(CALLER, {
+    bountyId: 3,
+    evidenceHash: "bafyexample",
+    evidenceRef: "https://example.com/pr/1",
+  });
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.func, "SubmitContribution");
+  assert.deepEqual(v.args, ["3", "bafyexample", "https://example.com/pr/1"]);
+  assert.equal(v.send, "");
+});
+
+test("buildApproveContributionCall carries the submission id and reason", () => {
+  const msg = buildApproveContributionCall(CALLER, 2, "meets all acceptance criteria");
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.func, "ApproveContribution");
+  assert.deepEqual(v.args, ["2", "meets all acceptance criteria"]);
+  assert.equal(v.send, "");
+});
+
+test("buildRejectContributionCall carries the submission id and reason", () => {
+  const msg = buildRejectContributionCall(CALLER, 2, "does not meet criteria");
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.func, "RejectContribution");
+  assert.deepEqual(v.args, ["2", "does not meet criteria"]);
   assert.equal(v.send, "");
 });

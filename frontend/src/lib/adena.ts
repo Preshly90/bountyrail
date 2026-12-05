@@ -242,6 +242,58 @@ export function buildRefundBountyCall(
   return buildMsgCall(caller, "RefundBounty", [String(id)]);
 }
 
+/**
+ * Submit work on an open bounty: an evidence content hash and/or a
+ * human-readable evidence link. At least one must be non-empty — the
+ * realm refuses a submission with neither. The realm also refuses a
+ * second live submission from the same developer on the same bounty
+ * (a rejected submission is decided, so resubmission after a rejection
+ * is allowed).
+ */
+export function buildSubmitContributionCall(
+  caller: string,
+  input: { bountyId: number; evidenceHash: string; evidenceRef: string },
+): TransactionMessage {
+  return buildMsgCall(caller, "SubmitContribution", [
+    String(input.bountyId),
+    input.evidenceHash,
+    input.evidenceRef,
+  ]);
+}
+
+/**
+ * Approve a pending submission with a reason, recorded on-chain.
+ * Approval alone never pays — settlement is a separate ReleaseReward
+ * call. Only the bounty's authorized reviewer may approve.
+ */
+export function buildApproveContributionCall(
+  caller: string,
+  submissionId: number,
+  reason: string,
+): TransactionMessage {
+  return buildMsgCall(caller, "ApproveContribution", [
+    String(submissionId),
+    reason,
+  ]);
+}
+
+/**
+ * Reject a pending submission with a reason, recorded on-chain.
+ * Rejection does not pay and does not release escrow; the bounty stays
+ * open for other submissions, and the rejected developer may submit
+ * corrected work. Only the bounty's authorized reviewer may reject.
+ */
+export function buildRejectContributionCall(
+  caller: string,
+  submissionId: number,
+  reason: string,
+): TransactionMessage {
+  return buildMsgCall(caller, "RejectContribution", [
+    String(submissionId),
+    reason,
+  ]);
+}
+
 export interface RealmCallResult {
   hash: string;
   gasUsed?: string;
