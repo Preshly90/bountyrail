@@ -126,8 +126,16 @@ export async function connectWallet(): Promise<WalletAccount> {
   await s.connectWallet();
   const connected = await s.isConnected().catch(() => null);
   if (connected?.status !== "success" || !connected.data) {
+    // Surface the SDK's own failure reason instead of a generic message:
+    // WALLET_LOCKED vs CONNECTION_REJECTED vs NOT_CONNECTED point at
+    // different fixes (unlock the extension, approve the popup, or
+    // check the extension has a wallet at all), and the generic text
+    // hides which one it is. Unknown types fall through to the fallback.
     throw new AdenaRejectedError(
-      "Adena did not connect — the request may have been rejected, or the wallet may be locked. Approve the connection in the extension and try again.",
+      describeWalletFailure(
+        connected?.type,
+        "Adena did not connect — the request may have been rejected, or the wallet may be locked. Approve the connection in the extension and try again.",
+      ),
     );
   }
   const res = await s.getAccount();
