@@ -102,7 +102,7 @@ test("connectWallet fails fast when no extension is present", async () => {
 });
 
 test("buildMsgCall produces a /vm.m_call message matching the gnokey probe", () => {
-  const msg = buildMsgCall(CALLER, "GetBountyCount", []);
+  const msg = buildMsgCall(CALLER, "GetBountyCount", [], REALM);
   assert.equal(msg.type, "/vm.m_call");
   const v = msg.value as unknown as Record<string, unknown>;
   assert.equal(v.caller, CALLER);
@@ -171,7 +171,7 @@ test("buildMsgCall carries an explicit send amount when given", () => {
 });
 
 test("buildFundBountyCall attaches exactly the budget in ugnot", () => {
-  const msg = buildFundBountyCall(CALLER, 2, 1_000_000);
+  const msg = buildFundBountyCall(CALLER, 2, 1_000_000, REALM);
   const v = msg.value as unknown as Record<string, unknown>;
   assert.equal(v.func, "FundBounty");
   assert.deepEqual(v.args, ["2"]);

@@ -287,12 +287,13 @@ export function buildFundBountyCall(
   caller: string,
   id: number,
   budgetUgnot: number,
+  pkgPath: string = REALM_PATH,
 ): TransactionMessage {
   return buildMsgCall(
     caller,
     "FundBounty",
     [String(id)],
-    REALM_PATH,
+    pkgPath,
     `${budgetUgnot}ugnot`,
   );
 }

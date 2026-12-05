@@ -10,11 +10,12 @@ export const GNO_RPC_URL =
 export const GNO_CHAIN_ID =
   process.env.NEXT_PUBLIC_GNO_CHAIN_ID ?? "onyx-1";
 
-// Local development realm path. The Onyx deployment will use the deployer's
-// address namespace: gno.land/r/<g1-address>/bountyrail — set
-// NEXT_PUBLIC_REALM_PATH to that value once the realm is deployed.
+// Production realm path (deployed to Onyx 2026-12-05 ~22:26 WAT, tx
+// B7unlsQFrjneWwYpkaWzpmkTGrtQGDJ8MW/3CRoMhTE=, height 1,651,406).
+// Local development can override it with NEXT_PUBLIC_REALM_PATH.
 export const REALM_PATH =
-  process.env.NEXT_PUBLIC_REALM_PATH ?? "gno.land/r/bountyrail/bountyrail";
+  process.env.NEXT_PUBLIC_REALM_PATH ??
+  "gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrail";
 
 // Gno.land's smallest unit: 1 GNOT = 1_000_000 ugnot.
 export const UGNOT_PER_GNOT = 1_000_000;
