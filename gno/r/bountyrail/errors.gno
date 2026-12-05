@@ -1,0 +1,23 @@
+// Realm error values. Crossing functions panic with these; tests assert on
+// the internal helpers that return them.
+package bountyrail
+
+import "errors"
+
+var (
+	errBountyNotFound    = errors.New("bounty not found")
+	errSubmissionNotFound = errors.New("submission not found")
+	errNotOwner          = errors.New("caller is not the bounty owner")
+	errNotReviewer       = errors.New("caller is not the authorized reviewer")
+	errEmptyTitle        = errors.New("title must not be empty")
+	errInputTooLong      = errors.New("input exceeds maximum length")
+	errBadBudget         = errors.New("budget must be positive")
+	errBadDeadline       = errors.New("deadline must be a future block height")
+	errNoReviewer        = errors.New("a reviewer address is required")
+	errBadStatus         = errors.New("bounty is not in a state that allows this action")
+	errWorkBegun         = errors.New("work has begun; bounty can no longer be updated")
+	errPendingSubmission = errors.New("a submission is still pending")
+	errNotOpen           = errors.New("bounty is not open for submissions")
+	errNoEvidence        = errors.New("an evidence hash or reference is required")
+	errDisputed          = errors.New("bounty is disputed; settlement is locked")
+)
