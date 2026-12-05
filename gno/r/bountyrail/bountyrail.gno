@@ -74,6 +74,12 @@ const (
 	SubDisputed SubmissionStatus = "disputed"
 )
 
+// Input limits. Title, description and criteria already had on-chain
+// caps (200 / 5000 / 5000); skills was the one unbounded field, so it
+// gets the same treatment here and in the frontend forms: 500 characters
+// for the comma-joined skills string.
+const maxSkillsLength = 500
+
 // ---------------------------------------------------------------------------
 // State types
 // ---------------------------------------------------------------------------
@@ -292,7 +298,7 @@ func createBounty(caller address, title, description, skills string, budget, dea
 	if strings.TrimSpace(title) == "" {
 		return 0, errEmptyTitle
 	}
-	if len(title) > 200 || len(description) > 5000 || len(criteria) > 5000 {
+	if len(title) > 200 || len(description) > 5000 || len(criteria) > 5000 || len(skills) > maxSkillsLength {
 		return 0, errInputTooLong
 	}
 	if budget <= 0 {
@@ -303,6 +309,11 @@ func createBounty(caller address, title, description, skills string, budget, dea
 	}
 	if reviewer == "" {
 		return 0, errNoReviewer
+	}
+	// Reviewer independence: the owner decides disputes, so the owner
+	// must not also be the reviewer who makes the first decision.
+	if reviewer == caller {
+		return 0, errSelfReview
 	}
 	id := len(bounties) + 1
 	b := &Bounty{
@@ -345,7 +356,7 @@ func updateBounty(caller address, id int, title, description, skills, criteria s
 	if strings.TrimSpace(title) == "" {
 		return errEmptyTitle
 	}
-	if len(title) > 200 || len(description) > 5000 || len(criteria) > 5000 {
+	if len(title) > 200 || len(description) > 5000 || len(criteria) > 5000 || len(skills) > maxSkillsLength {
 		return errInputTooLong
 	}
 	if deadline <= now() {

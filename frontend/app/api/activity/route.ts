@@ -11,6 +11,12 @@
 // GET route handlers are dynamic by default in Next 16, so no segment
 // config is needed. The 15s in-memory cache is per server instance only
 // and exists to keep a burst of page loads from hammering the RPC.
+//
+// The cache holds the COMPLETE event set and its metadata, never a
+// per-request slice: a request for 50 events must not leak its limit
+// into a later request for 100 (or vice versa) inside the cache window.
+// Every response is sliced from the cached full set to that request's
+// own limit, and `total` always reports the complete event count.
 import { NextResponse } from "next/server";
 import { buildActivity } from "../../../src/lib/activity";
 import {
@@ -24,7 +30,15 @@ import {
 
 const CACHE_TTL_MS = 15_000;
 
-let cached: { at: number; payload: unknown } | null = null;
+interface CachedFeed {
+  at: number;
+  generatedAt: string;
+  chainHeight: number | null;
+  total: number;
+  events: unknown[];
+}
+
+let cached: CachedFeed | null = null;
 
 export async function GET(request: Request) {
   const url = new URL(request.url);
@@ -34,42 +48,49 @@ export async function GET(request: Request) {
   );
 
   const now = Date.now();
-  if (cached && now - cached.at < CACHE_TTL_MS) {
-    return NextResponse.json({ ...(cached.payload as object), cached: true });
-  }
-
-  try {
-    const [bounties, submissions, settlements, disputes, chain] =
-      await Promise.all([
-        listBounties(),
-        listSubmissions(),
-        listSettlements(),
-        listDisputes(),
-        getChainInfo().catch(() => null),
-      ]);
-    const events = buildActivity(bounties, submissions, settlements, disputes);
-    const payload = {
-      generatedAt: new Date(now).toISOString(),
-      chainHeight: chain?.height ?? null,
-      total: events.length,
-      events: events.slice(0, limit),
-      cached: false,
-    };
-    cached = { at: now, payload };
-    return NextResponse.json(payload);
-  } catch (err) {
-    if (err instanceof RealmNotDeployedError) {
+  let feed = cached && now - cached.at < CACHE_TTL_MS ? cached : null;
+  const fromCache = feed !== null;
+  if (!feed) {
+    try {
+      const [bounties, submissions, settlements, disputes, chain] =
+        await Promise.all([
+          listBounties(),
+          listSubmissions(),
+          listSettlements(),
+          listDisputes(),
+          getChainInfo().catch(() => null),
+        ]);
+      const events = buildActivity(bounties, submissions, settlements, disputes);
+      feed = {
+        at: now,
+        generatedAt: new Date(now).toISOString(),
+        chainHeight: chain?.height ?? null,
+        total: events.length,
+        events,
+      };
+      cached = feed;
+    } catch (err) {
+      if (err instanceof RealmNotDeployedError) {
+        return NextResponse.json(
+          { error: "BountyRail realm is not deployed on the connected chain." },
+          { status: 503 },
+        );
+      }
       return NextResponse.json(
-        { error: "BountyRail realm is not deployed on the connected chain." },
-        { status: 503 },
+        {
+          error:
+            err instanceof Error ? err.message : "Could not read the realm.",
+        },
+        { status: 502 },
       );
     }
-    return NextResponse.json(
-      {
-        error:
-          err instanceof Error ? err.message : "Could not read the realm.",
-      },
-      { status: 502 },
-    );
   }
+
+  return NextResponse.json({
+    generatedAt: feed.generatedAt,
+    chainHeight: feed.chainHeight,
+    total: feed.total,
+    events: feed.events.slice(0, limit),
+    cached: fromCache,
+  });
 }

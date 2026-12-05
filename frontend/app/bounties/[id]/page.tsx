@@ -163,6 +163,7 @@ export default function BountyDetailPage({
     if (description.length > 5000) return setActionError("Description must be at most 5000 characters.");
     if (criteria.length > 5000) return setActionError("Acceptance criteria must be at most 5000 characters.");
     const skillList = skills.split(",").map((s) => s.trim()).filter(Boolean);
+    if (skillList.join(", ").length > 500) return setActionError("Skills must be at most 500 characters in total.");
     const deadlineDate = new Date(deadline);
     if (Number.isNaN(deadlineDate.getTime())) return setActionError("Deadline is not a valid date.");
     if (deadlineDate.getTime() - Date.now() < 60 * 60 * 1000) {
@@ -781,8 +782,11 @@ export default function BountyDetailPage({
                 <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} className={inputCls} maxLength={5000} />
               </label>
               <label className="flex flex-col gap-1 text-sm">
-                <span className="font-medium text-zinc-200">Skills (comma separated)</span>
-                <input value={skills} onChange={(e) => setSkills(e.target.value)} className={inputCls} />
+                <span className="flex items-baseline justify-between">
+                  <span className="font-medium text-zinc-200">Skills (comma separated)</span>
+                  <span className="text-xs text-zinc-500">{skills.length}/500</span>
+                </span>
+                <input value={skills} onChange={(e) => setSkills(e.target.value)} className={inputCls} maxLength={500} />
               </label>
               <label className="flex flex-col gap-1 text-sm">
                 <span className="font-medium text-zinc-200">Acceptance criteria</span>

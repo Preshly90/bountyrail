@@ -109,6 +109,7 @@ export default function EscrowPage() {
                 block — is recorded on-chain here.
               </p>
             ) : (
+              <div className="overflow-x-auto">
               <table className="mt-3 w-full text-left text-sm">
                 <thead>
                   <tr className="text-zinc-500">
@@ -140,6 +141,7 @@ export default function EscrowPage() {
                   ))}
                 </tbody>
               </table>
+              </div>
             )}
           </div>
 

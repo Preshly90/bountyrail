@@ -14,6 +14,7 @@ var (
 	errBadBudget         = errors.New("budget must be positive")
 	errBadDeadline       = errors.New("deadline must be a future block height")
 	errNoReviewer        = errors.New("a reviewer address is required")
+	errSelfReview        = errors.New("bounty owner cannot be the reviewer")
 	errBadStatus         = errors.New("bounty is not in a state that allows this action")
 	errWorkBegun         = errors.New("work has begun; bounty can no longer be updated")
 	errPendingSubmission = errors.New("a submission is still pending")

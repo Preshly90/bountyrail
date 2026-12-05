@@ -454,10 +454,27 @@ export async function getSettlement(
 }
 
 /**
+ * True only for the realm's expected "no settlement for this submission"
+ * response. GetSettlement panics with errSettlementNotFound ("settlement
+ * not found") for a submission that has not been paid, and that panic
+ * surfaces here as a GnoQueryError carrying the realm message. Every
+ * other failure — timeout, RPC outage, malformed response, parse error —
+ * is NOT a missing settlement and must not be swallowed as one.
+ */
+export function isSettlementNotFound(err: unknown): boolean {
+  return (
+    err instanceof GnoQueryError &&
+    err.message.toLowerCase().includes("settlement not found")
+  );
+}
+
+/**
  * All recorded settlements, newest first. The realm keys settlements by
  * submission ID and panics for submissions with none, so this enumerates
  * submissions and keeps the ones that resolve — a missing settlement for
- * a submission is the normal unreleased case, not an error.
+ * a submission is the normal unreleased case, not an error. Any other
+ * failure (network, RPC, parse) is rethrown so a partial list is never
+ * presented as complete.
  */
 export async function listSettlements(
   rpcUrl: string = GNO_RPC_URL,
@@ -468,7 +485,10 @@ export async function listSettlements(
   const subCount = await getSubmissionCount(rpcUrl, realmPath);
   const out: Settlement[] = [];
   for (let sid = 1; sid <= subCount; sid++) {
-    const s = await getSettlement(sid, rpcUrl, realmPath).catch(() => null);
+    const s = await getSettlement(sid, rpcUrl, realmPath).catch((err) => {
+      if (isSettlementNotFound(err)) return null;
+      throw err;
+    });
     if (s) out.push(s);
   }
   return out.sort((a, b) => b.id - a.id);
@@ -563,13 +583,12 @@ export async function listSubmissions(
   const ids = Array.from({ length: count }, (_, i) => i + 1);
   const out: Submission[] = [];
   for (let i = 0; i < ids.length; i += 5) {
+    // IDs 1..count all exist (the realm appends sequentially), so a read
+    // failure here is a real error — network, RPC or parse — not a
+    // missing record. It rejects the whole list so the caller shows an
+    // error instead of a silently incomplete history.
     const batch = await Promise.all(
-      ids.slice(i, i + 5).map((id) =>
-        getSubmission(id, rpcUrl, realmPath).catch((err) => {
-          console.warn(`skipping submission ${id}:`, err);
-          return null;
-        }),
-      ),
+      ids.slice(i, i + 5).map((id) => getSubmission(id, rpcUrl, realmPath)),
     );
     for (const s of batch) if (s) out.push(s);
   }
@@ -674,7 +693,9 @@ export async function getDispute(
   return parseDispute(fields);
 }
 
-/** All disputes, newest first. */
+/** All disputes, newest first. IDs 1..count all exist (the realm appends
+ * sequentially), so a read failure is a real error, not a missing record,
+ * and it rejects the whole list instead of silently dropping a dispute. */
 export async function listDisputes(
   rpcUrl: string = GNO_RPC_URL,
   realmPath: string = REALM_PATH,
@@ -685,12 +706,7 @@ export async function listDisputes(
   const out: Dispute[] = [];
   for (let i = 0; i < ids.length; i += 5) {
     const batch = await Promise.all(
-      ids.slice(i, i + 5).map((id) =>
-        getDispute(id, rpcUrl, realmPath).catch((err) => {
-          console.warn(`skipping dispute ${id}:`, err);
-          return null;
-        }),
-      ),
+      ids.slice(i, i + 5).map((id) => getDispute(id, rpcUrl, realmPath)),
     );
     for (const d of batch) if (d) out.push(d);
   }

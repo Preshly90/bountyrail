@@ -191,7 +191,7 @@ export function shortAddress(address: string): string {
 }
 
 export function WalletConnect() {
-  const { address, chainId, status, error, connect, disconnect } = useWallet();
+  const { address, chainId, status, connect, disconnect } = useWallet();
   if (status === "connected" && address) {
     return (
       <span className="flex items-center gap-2">
@@ -212,29 +212,41 @@ export function WalletConnect() {
     );
   }
   return (
-    <span className="flex flex-col items-end gap-1">
-      <button
-        onClick={connect}
-        disabled={status === "connecting"}
-        className="rounded-lg bg-emerald-500 px-3 py-1.5 text-sm font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
-      >
-        {status === "connecting" ? "Connecting…" : "Connect Adena"}
-      </button>
-      {error && (
-        <span className="max-w-64 text-right text-xs text-amber-300">
-          {error.message}{" "}
-          {error.isInstall && (
-            <a
-              href="https://adena.app/"
-              target="_blank"
-              rel="noreferrer"
-              className="underline"
-            >
-              Get Adena
-            </a>
-          )}
-        </span>
-      )}
-    </span>
+    <button
+      onClick={connect}
+      disabled={status === "connecting"}
+      className="shrink-0 rounded-lg bg-emerald-500 px-3 py-1.5 text-sm font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
+    >
+      {status === "connecting" ? "Connecting…" : "Connect Adena"}
+    </button>
+  );
+}
+
+/**
+ * Wallet error as a full-width strip below the header bar (rendered in
+ * app/layout.tsx). It used to sit under the Connect button inside the
+ * header row, where its 256px width widened the row past the viewport on
+ * phones and pushed the whole page sideways. As a banner it wraps
+ * naturally at any width and never affects the header row.
+ */
+export function WalletErrorBanner() {
+  const { error } = useWallet();
+  if (!error) return null;
+  return (
+    <div className="border-b border-amber-400/30 bg-amber-400/10 px-4 py-2 text-xs leading-relaxed text-amber-300 sm:text-sm">
+      <div className="mx-auto max-w-6xl">
+        {error.message}{" "}
+        {error.isInstall && (
+          <a
+            href="https://adena.app/"
+            target="_blank"
+            rel="noreferrer"
+            className="underline"
+          >
+            Get Adena
+          </a>
+        )}
+      </div>
+    </div>
   );
 }

@@ -106,6 +106,30 @@ func TestCreateValidation(t *testing.T) {
 	if _, err := createBounty(owner, "t", "d", "Gno", 100, futureHeight, "c", ""); err != errNoReviewer {
 		t.Fatalf("no reviewer: expected errNoReviewer, got %v", err)
 	}
+	if _, err := createBounty(owner, "t", "d", "Gno", 100, futureHeight, "c", owner); err != errSelfReview {
+		t.Fatalf("owner as reviewer: expected errSelfReview, got %v", err)
+	}
+}
+
+// Skills is bounded on-chain at 500 characters (the comma-joined string).
+// The boundary is enforced in both create and update, and the frontend
+// mirrors it — so a direct realm call cannot bypass the form's limit.
+func TestSkillsLengthBound(t *testing.T) {
+	resetState()
+	atCap := strings.Repeat("s", 500)
+	overCap := strings.Repeat("s", 501)
+	if _, err := createBounty(owner, "t", "d", atCap, 100, futureHeight, "c", reviewer); err != nil {
+		t.Fatalf("skills at 500: expected success, got %v", err)
+	}
+	if _, err := createBounty(owner, "t", "d", overCap, 100, futureHeight, "c", reviewer); err != errInputTooLong {
+		t.Fatalf("skills at 501: expected errInputTooLong, got %v", err)
+	}
+	if err := updateBounty(owner, 1, "t", "d", atCap, "c", futureHeight); err != nil {
+		t.Fatalf("update skills at 500: expected success, got %v", err)
+	}
+	if err := updateBounty(owner, 1, "t", "d", overCap, "c", futureHeight); err != errInputTooLong {
+		t.Fatalf("update skills at 501: expected errInputTooLong, got %v", err)
+	}
 }
 
 func TestNonOwnerCannotUpdateOrClose(t *testing.T) {

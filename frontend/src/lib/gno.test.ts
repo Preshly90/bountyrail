@@ -20,12 +20,17 @@ import {
   gnoStringValue,
   gnotToUgnot,
   isGnoAddress,
+  isSettlementNotFound,
+  listDisputes,
+  listSettlements,
+  listSubmissions,
   parseBounty,
   parseBountyList,
   parseDeveloperProfile,
   parseDispute,
   parseSettlement,
   parseSubmission,
+  GnoQueryError,
   type Bounty,
   type DeveloperProfile,
   type Dispute,
@@ -571,4 +576,179 @@ test("buildPassport with no disputes keeps an empty dispute history", () => {
   const { profile, settlements, submissions, bounties } = passportRecords();
   const passport = buildPassport(profile, settlements, submissions, bounties);
   assert.deepEqual(passport.disputes, []);
+});
+
+// --- RPC error handling -----------------------------------------------------
+// The list readers must not present a partial list as complete: only the
+// realm's expected "settlement not found" is skipped; every other failure
+// (network, RPC, parse) rejects the list. These tests stub fetch at the
+// ABCI layer and answer qeval/qobject calls from the real fixtures.
+
+function int64N(n: number): string {
+  const buf = Buffer.alloc(8);
+  buf.writeBigInt64LE(BigInt(n));
+  return buf.toString("base64");
+}
+
+function countResult(n: number): unknown {
+  return {
+    results: [
+      { T: { "@type": "/gno.PrimitiveType", value: "32" }, N: int64N(n) },
+    ],
+  };
+}
+
+function refResult(objectId: string, typeId: string): unknown {
+  return {
+    results: [
+      {
+        T: { "@type": "/gno.RefType", ID: typeId },
+        V: { "@type": "/gno.RefValue", ObjectID: objectId, Hash: "00" },
+      },
+    ],
+  };
+}
+
+const SETTLEMENT_NOT_FOUND_LOG =
+  'log:--= Error =--\nData: vm.panicError{value:"settlement not found", format:"settlement not found"}';
+
+/**
+ * Install a fetch stub that answers ABCI queries from a handler. The
+ * handler receives the decoded expression (for qeval) or object ID (for
+ * qobject) and the query path, and returns the JSON object to encode as
+ * the response Data, { __errorLog } for a realm panic, or "throw" for a
+ * network failure. Returns a restore function.
+ */
+function installMockRpc(
+  handler: (decoded: string, path: string) => unknown,
+): () => void {
+  const orig = globalThis.fetch;
+  globalThis.fetch = (async (input: unknown) => {
+    const url = new URL(String(input));
+    if (url.pathname.endsWith("/status")) {
+      return { ok: false, status: 500, json: async () => ({}) } as unknown as Response;
+    }
+    const path = url.searchParams.get("path") ?? "";
+    const dataHex = (url.searchParams.get("data") ?? "").replace(/^0x/, "");
+    const decoded = Buffer.from(dataHex, "hex").toString("utf8");
+    const out = handler(decoded, path);
+    if (out === "throw") throw new Error("mock network failure");
+    if (
+      typeof out === "object" &&
+      out !== null &&
+      "__errorLog" in out
+    ) {
+      return {
+        ok: true,
+        json: async () => ({
+          result: {
+            response: {
+              ResponseBase: {
+                Error: { "@type": "/vm.panicError" },
+                Log: (out as { __errorLog: string }).__errorLog,
+              },
+            },
+          },
+        }),
+      } as unknown as Response;
+    }
+    const b64 = Buffer.from(JSON.stringify(out)).toString("base64");
+    return {
+      ok: true,
+      json: async () => ({
+        result: { response: { ResponseBase: { Data: b64 } } },
+      }),
+    } as unknown as Response;
+  }) as typeof fetch;
+  return () => {
+    globalThis.fetch = orig;
+  };
+}
+
+function qobjectFields(fixtureName: string): unknown {
+  const f = loadFixture(fixtureName) as { value: { Fields: unknown[] } };
+  return { value: { Fields: f.value.Fields } };
+}
+
+test("isSettlementNotFound matches only the realm's missing-settlement error", () => {
+  assert.equal(
+    isSettlementNotFound(new GnoQueryError("settlement not found")),
+    true,
+  );
+  assert.equal(
+    isSettlementNotFound(
+      new GnoQueryError("cannot reach the Gno RPC: mock network failure"),
+    ),
+    false,
+  );
+  assert.equal(isSettlementNotFound(new Error("settlement not found")), false);
+  assert.equal(isSettlementNotFound(null), false);
+});
+
+test("listSettlements skips a missing settlement but rethrows a network failure", async () => {
+  const restore = installMockRpc((decoded, path) => {
+    if (path.includes("qobject")) return qobjectFields("qobject-settlement1.json");
+    if (decoded.includes("GetSettlementCount()")) return countResult(1);
+    if (decoded.includes("GetSubmissionCount()")) return countResult(2);
+    if (decoded.includes("GetSettlement(1)"))
+      return { __errorLog: SETTLEMENT_NOT_FOUND_LOG };
+    if (decoded.includes("GetSettlement(2)"))
+      return refResult("test-settlement-object", "gno.land/r/bountyrail/bountyrail.Settlement");
+    throw new Error(`unexpected rpc call: ${decoded}`);
+  });
+  try {
+    const list = await listSettlements(
+      "https://rpc.test",
+      "gno.land/r/test/bountyrail",
+    );
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, 1);
+  } finally {
+    restore();
+  }
+
+  const restore2 = installMockRpc(() => "throw");
+  try {
+    await assert.rejects(() =>
+      listSettlements("https://rpc.test", "gno.land/r/test/bountyrail"),
+    );
+  } finally {
+    restore2();
+  }
+});
+
+test("listSubmissions rejects when a submission read fails", async () => {
+  const restore = installMockRpc((decoded, path) => {
+    if (path.includes("qobject")) return qobjectFields("qobject-submission1.json");
+    if (decoded.includes("GetSubmissionCount()")) return countResult(2);
+    if (decoded.includes("GetSubmission(1)"))
+      return refResult("test-submission-object", "gno.land/r/bountyrail/bountyrail.Submission");
+    if (decoded.includes("GetSubmission(2)")) return "throw";
+    throw new Error(`unexpected rpc call: ${decoded}`);
+  });
+  try {
+    await assert.rejects(() =>
+      listSubmissions("https://rpc.test", "gno.land/r/test/bountyrail"),
+    );
+  } finally {
+    restore();
+  }
+});
+
+test("listDisputes rejects when a dispute read fails", async () => {
+  const restore = installMockRpc((decoded, path) => {
+    if (path.includes("qobject")) return qobjectFields("qobject-dispute1.json");
+    if (decoded.includes("GetDisputeCount()")) return countResult(2);
+    if (decoded.includes("GetDispute(1)"))
+      return refResult("test-dispute-object", "gno.land/r/bountyrail/bountyrail.Dispute");
+    if (decoded.includes("GetDispute(2)")) return "throw";
+    throw new Error(`unexpected rpc call: ${decoded}`);
+  });
+  try {
+    await assert.rejects(() =>
+      listDisputes("https://rpc.test", "gno.land/r/test/bountyrail"),
+    );
+  } finally {
+    restore();
+  }
 });

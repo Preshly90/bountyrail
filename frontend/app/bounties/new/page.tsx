@@ -68,6 +68,7 @@ export default function CreateBountyPage() {
     if (criteria.length > 5000) return setError("Acceptance criteria must be at most 5000 characters.");
     const skillList = skills.split(",").map((s) => s.trim()).filter(Boolean);
     if (skillList.length === 0) return setError("Add at least one skill.");
+    if (skillList.join(", ").length > 500) return setError("Skills must be at most 500 characters in total.");
     const budgetGnot = Number(budget);
     if (!Number.isFinite(budgetGnot) || budgetGnot <= 0) {
       return setError("Budget must be a positive number of GNOT.");
@@ -167,8 +168,11 @@ export default function CreateBountyPage() {
           <textarea rows={3} value={description} onChange={(e) => setDescription(e.target.value)} placeholder="What needs to be done, and what done looks like…" className={inputCls} maxLength={5000} />
         </label>
         <label className="flex flex-col gap-1 text-sm">
-          <span className="font-medium text-zinc-200">Skills (comma separated)</span>
-          <input value={skills} onChange={(e) => setSkills(e.target.value)} placeholder="Gno, Docs, Frontend" className={inputCls} />
+          <span className="flex items-baseline justify-between">
+            <span className="font-medium text-zinc-200">Skills (comma separated)</span>
+            <span className="text-xs text-zinc-500">{skills.length}/500</span>
+          </span>
+          <input value={skills} onChange={(e) => setSkills(e.target.value)} placeholder="Gno, Docs, Frontend" className={inputCls} maxLength={500} />
         </label>
         <label className="flex flex-col gap-1 text-sm">
           <span className="font-medium text-zinc-200">Budget (GNOT)</span>
