@@ -2,8 +2,9 @@
 // from the realm through /api/activity. The feed is a read model only:
 // bounties, submissions, settlements and disputes on-chain are the
 // authority, and this page re-reads them on every visit (plus Refresh).
-// Events the realm dates carry a block height; status-derived events
-// (funded / opened) carry no height — see src/lib/activity for why.
+// Events carry the block height the realm records for them (Phase 8
+// records transition heights on the Bounty, so funding, opening and
+// closing are dated like everything else).
 "use client";
 
 import Link from "next/link";
@@ -14,6 +15,7 @@ const KIND_LABELS: Record<ActivityEvent["kind"], string> = {
   bounty_created: "Bounty created",
   bounty_funded: "Bounty funded",
   bounty_opened: "Bounty opened",
+  bounty_closed: "Bounty closed",
   submission: "Submission",
   approval: "Approved",
   rejection: "Rejected",

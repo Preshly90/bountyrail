@@ -7,9 +7,9 @@
 // Phase 5 wires the Contribution Passport to settlement: releaseReward
 // updates the developer's profile (Completed, TotalEarned) only on a
 // verified release, so the Passport derives from settled work alone.
-// Phase 6 adds disputes: a rejected developer may challenge the
-// rejection, the bounty owner resolves it, and settlement stays locked
-// while a dispute is open.
+// Phase 8 (hardening) adds deadline enforcement on submit/open,
+// transition heights on the Bounty record (funded/opened/closed), and
+// the ListBounties read helper for the frontend's marketplace list.
 //
 // Funding verification follows the documented Gno pattern
 // (docs/resources/effective-gno.md "Verifying inbound Coin payments" and
@@ -79,6 +79,11 @@ const (
 // ---------------------------------------------------------------------------
 
 // Bounty is a funded task published by a project owner.
+// Transition heights (Phase 8): FundedAt / OpenedAt / ClosedAt record
+// the block height of each lifecycle transition (0 = never happened),
+// so the activity feed can date funding, opening and closing instead
+// of showing them as undated status-derived events. Settlement already
+// carries its own PaidAt on the Settlement record.
 type Bounty struct {
 	ID           int
 	Owner        address
@@ -92,6 +97,9 @@ type Bounty struct {
 	Status       BountyStatus
 	FundedAmount int64 // ugnot actually received; verified in Phase 3
 	CreatedAt    int64 // block height at creation
+	FundedAt     int64 // block height funded (0 = never)
+	OpenedAt     int64 // block height opened for submissions (0 = never)
+	ClosedAt     int64 // block height closed or refunded (0 = never)
 }
 
 // Submission is one developer's contribution to a bounty.
@@ -373,6 +381,7 @@ func closeBounty(caller address, id int) error {
 		return errEscrowHeld
 	}
 	b.Status = StatusClosed
+	b.ClosedAt = now()
 	return nil
 }
 
@@ -383,6 +392,15 @@ func submitContribution(caller address, bountyID int, evidenceHash, evidenceRef 
 	}
 	if b.Status != StatusOpen && b.Status != StatusSubmitted {
 		return 0, errNotOpen
+	}
+	// Deadline enforcement (Phase 8, blueprint §9: "expired ... bounty
+	// submissions" are rejected). The deadline is a block height; once
+	// the chain has passed it, no new work is accepted — even though the
+	// bounty is still nominally Open. Work submitted before the
+	// deadline may still be reviewed and paid afterwards: approval,
+	// rejection and release do not check the deadline.
+	if now() > b.Deadline {
+		return 0, errDeadlinePassed
 	}
 	if strings.TrimSpace(evidenceHash) == "" && strings.TrimSpace(evidenceRef) == "" {
 		return 0, errNoEvidence
@@ -514,6 +532,7 @@ func fundBounty(caller address, id int, sent chain.Coins) error {
 		return errBadFunding
 	}
 	b.FundedAmount = b.Budget
+	b.FundedAt = now()
 	b.Status = StatusFunded
 	return nil
 }
@@ -531,6 +550,14 @@ func openBounty(caller address, id int) error {
 	if b.Status != StatusFunded {
 		return errBadStatus
 	}
+	// Opening a bounty whose deadline already passed would create a
+	// bounty nobody can submit to (submit refuses expired bounties).
+	// The owner can extend the deadline first — UpdateBounty is allowed
+	// while Funded — then open.
+	if now() > b.Deadline {
+		return errDeadlinePassed
+	}
+	b.OpenedAt = now()
 	b.Status = StatusOpen
 	return nil
 }
@@ -630,6 +657,7 @@ func refundBounty(cur realm, id int) error {
 	bk.SendCoins(cur.Address(), b.Owner, chain.NewCoins(chain.NewCoin("ugnot", b.FundedAmount)))
 	b.FundedAmount = 0
 	b.Status = StatusClosed
+	b.ClosedAt = now()
 	return nil
 }
 
@@ -908,6 +936,36 @@ func GetBounty(id int) Bounty {
 // GetBountyCount returns the number of bounties created so far.
 func GetBountyCount() int {
 	return len(bounties)
+}
+
+// ListBounties returns a page of bounties in creation order (Phase 8).
+// It replaces the frontend's 1 + 2N read pattern (count, then one
+// qeval + qobject per bounty) with a single qeval. Bounds are enforced
+// on-chain: offset clamps to 0, limit defaults to 10 when <= 0 and caps
+// at 100, so a caller can never ask the chain to serialise an unbounded
+// slice. The returned values are copies, like GetBounty.
+func ListBounties(offset, limit int) []Bounty {
+	if offset < 0 {
+		offset = 0
+	}
+	if limit <= 0 {
+		limit = 10
+	}
+	if limit > 100 {
+		limit = 100
+	}
+	if offset >= len(bounties) {
+		return []Bounty{}
+	}
+	end := offset + limit
+	if end > len(bounties) {
+		end = len(bounties)
+	}
+	out := make([]Bounty, 0, end-offset)
+	for _, b := range bounties[offset:end] {
+		out = append(out, *b)
+	}
+	return out
 }
 
 // GetSubmission returns a copy of the submission with the given ID.

@@ -16,7 +16,8 @@
 //      "Fields":[...]}}.
 // Field order follows the Bounty struct in gno/r/bountyrail/bountyrail.gno:
 //   ID, Owner, Reviewer, Title, Description, Skills, Budget, Deadline,
-//   Criteria, Status, FundedAmount, CreatedAt.
+//   Criteria, Status, FundedAmount, CreatedAt, FundedAt, OpenedAt,
+//   ClosedAt (transition heights added in Phase 8; 0 = never happened).
 import {
   GNOWEB_URL,
   GNO_CHAIN_ID,
@@ -50,6 +51,12 @@ export interface Bounty {
   status: BountyStatus;
   fundedUgnot: number;
   createdHeight: number;
+  /** Block height the bounty was funded (0 = never). */
+  fundedHeight: number;
+  /** Block height the bounty was opened for submissions (0 = never). */
+  openedHeight: number;
+  /** Block height the bounty was closed or refunded (0 = never). */
+  closedHeight: number;
 }
 
 /** The realm path is not deployed on the connected chain yet. */
@@ -112,6 +119,8 @@ export interface GnoTypedValue {
     Hash?: string;
     /** Inline struct fields — only on StructValue results. */
     Fields?: GnoTypedValue[];
+    /** Slice elements — only on SliceValue results (ListBounties). */
+    Base?: { List?: GnoTypedValue[] };
   };
   /** Base64 little-endian int64; absent when the value is 0. */
   N?: string;
@@ -246,9 +255,9 @@ async function qobjectJSON(
 
 /** Parse a Bounty from qobject_json Fields (positional, struct order). */
 export function parseBounty(fields: GnoTypedValue[]): Bounty {
-  if (fields.length !== 12) {
+  if (fields.length !== 15) {
     throw new GnoQueryError(
-      `unexpected Bounty shape: ${fields.length} fields, expected 12`,
+      `unexpected Bounty shape: ${fields.length} fields, expected 15`,
     );
   }
   const [
@@ -264,6 +273,9 @@ export function parseBounty(fields: GnoTypedValue[]): Bounty {
     status,
     funded,
     created,
+    fundedAt,
+    openedAt,
+    closedAt,
   ] = fields;
   return {
     id: gnoIntValue(id),
@@ -281,7 +293,37 @@ export function parseBounty(fields: GnoTypedValue[]): Bounty {
     status: gnoStringValue(status) as BountyStatus,
     fundedUgnot: gnoIntValue(funded),
     createdHeight: gnoIntValue(created),
+    fundedHeight: gnoIntValue(fundedAt),
+    openedHeight: gnoIntValue(openedAt),
+    closedHeight: gnoIntValue(closedAt),
   };
+}
+
+/**
+ * Parse the ListBounties qeval result: one SliceValue whose Base.List
+ * holds inline StructValues (verified live against gnodev v1.8.1 — the
+ * elements carry their Fields inline, so no qobject round-trip is
+ * needed). A RefValue element is resolved via qobject as a fallback.
+ */
+export async function parseBountyList(
+  result: GnoTypedValue,
+  rpcUrl: string = GNO_RPC_URL,
+): Promise<Bounty[]> {
+  const list = result.V?.Base?.List;
+  if (!list) {
+    throw new GnoQueryError("ListBounties returned no slice elements");
+  }
+  const out: Bounty[] = [];
+  for (const el of list) {
+    if (el.V?.Fields) {
+      out.push(parseBounty(el.V.Fields));
+    } else if (el.V?.ObjectID) {
+      out.push(parseBounty(await qobjectJSON(el.V.ObjectID, rpcUrl)));
+    } else {
+      throw new GnoQueryError("ListBounties element has neither Fields nor ObjectID");
+    }
+  }
+  return out;
 }
 
 export async function getBountyCount(
@@ -314,9 +356,10 @@ export async function getBounty(
 }
 
 /**
- * All bounties, newest first. Reads are 1 + 2N RPC calls (count, then
- * qeval + qobject per bounty); fine at hackathon scale, and a
- * ListBounties realm helper is a known Phase 8 optimisation.
+ * All bounties, newest first. Reads are 1 + ceil(N/100) RPC calls
+ * (count, then one ListBounties page per 100) — the Phase 8 realm
+ * helper returns inline StructValues in a single qeval, replacing the
+ * old 1 + 2N pattern (count, then qeval + qobject per bounty).
  */
 export async function listBounties(
   rpcUrl: string = GNO_RPC_URL,
@@ -324,20 +367,21 @@ export async function listBounties(
 ): Promise<Bounty[]> {
   const count = await getBountyCount(rpcUrl, realmPath);
   if (count === 0) return [];
-  const ids = Array.from({ length: count }, (_, i) => i + 1);
   const out: Bounty[] = [];
-  // Small batches to stay gentle on the public RPC.
-  for (let i = 0; i < ids.length; i += 5) {
-    const batch = await Promise.all(
-      ids.slice(i, i + 5).map((id) =>
-        getBounty(id, rpcUrl, realmPath).catch((err) => {
-          // A single unreadable bounty must not blank the marketplace.
-          console.warn(`skipping bounty ${id}:`, err);
-          return null;
-        }),
-      ),
+  for (let offset = 0; offset < count; offset += 100) {
+    const results = await qevalJSON(
+      `ListBounties(${offset},100)`,
+      rpcUrl,
+      realmPath,
     );
-    for (const b of batch) if (b) out.push(b);
+    if (results.length !== 1) {
+      throw new GnoQueryError(
+        `ListBounties returned ${results.length} results, expected 1`,
+      );
+    }
+    const page = await parseBountyList(results[0], rpcUrl);
+    out.push(...page);
+    if (page.length < 100) break;
   }
   return out.sort((a, b) => b.id - a.id);
 }

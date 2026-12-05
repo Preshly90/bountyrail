@@ -1,7 +1,8 @@
 // Unit tests for the activity feed builder (src/lib/activity.ts).
 // Pure aggregation over realm-shaped records — no network, no dates
-// invented: dated events carry the heights the realm records, and
-// status-derived events are undated by design.
+// invented: every event carries the height the realm records (Phase 8
+// added transition heights to the Bounty record, so funding, opening
+// and closing are dated like everything else).
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { buildActivity } from "./activity";
@@ -24,6 +25,9 @@ function bounty(over: Partial<Bounty>): Bounty {
     status: "open",
     fundedUgnot: 1_000_000,
     createdHeight: 10,
+    fundedHeight: 0,
+    openedHeight: 0,
+    closedHeight: 0,
     ...over,
   };
 }
@@ -53,22 +57,32 @@ test("bounty creation and submission carry their recorded heights", () => {
   assert.equal(sub?.submissionId, 1);
 });
 
-test("funded and open bounties appear as undated status-derived events", () => {
+test("funded, opened and closed transitions are dated from the recorded heights", () => {
   const events = buildActivity(
-    [bounty({ status: "funded" }), bounty({ id: 2, status: "open" })],
+    [
+      bounty({ status: "funded", fundedHeight: 11 }),
+      bounty({ id: 2, status: "open", fundedHeight: 11, openedHeight: 13 }),
+      bounty({ id: 3, status: "closed", fundedHeight: 11, openedHeight: 13, closedHeight: 15 }),
+    ],
     [],
     [],
     [],
   );
   const funded = events.find((e) => e.kind === "bounty_funded");
-  assert.equal(funded?.height, null);
+  assert.equal(funded?.height, 11);
   assert.match(funded?.summary ?? "", /escrow/);
   const opened = events.find((e) => e.kind === "bounty_opened");
-  assert.equal(opened?.height, null);
-  // Draft bounties get no status-derived event — only creation.
+  assert.equal(opened?.height, 13);
+  const closed = events.find((e) => e.kind === "bounty_closed");
+  assert.equal(closed?.height, 15);
+  assert.equal(closed?.bountyId, 3);
+  // A draft bounty (all transition heights 0) gets no transition event.
   const drafts = buildActivity([bounty({ status: "draft" })], [], [], []);
   assert.equal(drafts.some((e) => e.kind === "bounty_funded"), false);
   assert.equal(drafts.some((e) => e.kind === "bounty_opened"), false);
+  assert.equal(drafts.some((e) => e.kind === "bounty_closed"), false);
+  // Dated events sort newest-first across kinds.
+  assert.equal(events[0].kind, "bounty_closed");
 });
 
 test("approval, rejection and settlement events use decided/paid heights", () => {

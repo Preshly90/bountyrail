@@ -5,14 +5,12 @@
 // settlements, disputes) into a dated, human-readable feed. It stores
 // nothing and derives nothing the realm does not already record.
 //
-// Honesty limit, documented rather than papered over: the Bounty struct
-// records only CreatedAt. Funding, opening and closing leave no height on
-// the bounty itself, so those events are status-derived and undated
-// (height: null) — they say what the bounty is now, not when it changed.
-// Only creation, submission, decision, settlement and dispute events
-// carry a real block height. A production indexer (named follow-up in the
-// README) would record every transition height by watching new blocks;
-// this feed deliberately does not invent heights it cannot see.
+// Transition heights (Phase 8): the Bounty struct now records
+// FundedAt / OpenedAt / ClosedAt on-chain, so funding, opening and
+// closing are dated events like everything else. (Before Phase 8 the
+// Bounty recorded only CreatedAt, so those transitions were undated
+// status-derived events — that limit is gone; a production indexer is
+// still the named follow-up for full-text search, not for heights.)
 import {
   formatGnot,
   type Bounty,
@@ -25,6 +23,7 @@ export type ActivityKind =
   | "bounty_created"
   | "bounty_funded"
   | "bounty_opened"
+  | "bounty_closed"
   | "submission"
   | "approval"
   | "rejection"
@@ -34,7 +33,7 @@ export type ActivityKind =
 
 export interface ActivityEvent {
   kind: ActivityKind;
-  /** Block height when the realm records one; null for status-derived events. */
+  /** Block height when the realm records one; null only when the realm records none. */
   height: number | null;
   bountyId: number;
   submissionId?: number;
@@ -55,7 +54,8 @@ function bountyTitle(bounties: Map<number, Bounty>, id: number): string {
 
 /**
  * Build the feed from fresh realm reads. Dated events sort newest-first by
- * block height; undated status-derived events follow, newest bounty first.
+ * block height; events the realm never dated (none expected since Phase 8
+ * — every transition carries a height) follow, newest bounty first.
  * Nothing here is authoritative — re-reading the realm rebuilds it.
  */
 export function buildActivity(
@@ -76,18 +76,33 @@ export function buildActivity(
       actor: b.owner,
       summary: `Bounty ${bountyTitle(byId, b.id)} created by ${short(b.owner)} — ${formatGnot(b.budgetUgnot)} GNOT.`,
     });
-    // Status-derived: no height is recorded for these transitions, so
-    // they are undated by design (see the module header).
-    if (b.status === "funded" || b.status === "open") {
-      undated.push({
-        kind: b.status === "funded" ? "bounty_funded" : "bounty_opened",
-        height: null,
+    // Transition events, dated from the heights the realm records
+    // (Phase 8). A height of 0 means the transition never happened.
+    if (b.fundedHeight > 0) {
+      dated.push({
+        kind: "bounty_funded",
+        height: b.fundedHeight,
         bountyId: b.id,
         actor: b.owner,
-        summary:
-          b.status === "funded"
-            ? `Bounty ${bountyTitle(byId, b.id)} funded — ${formatGnot(b.fundedUgnot)} GNOT held in escrow.`
-            : `Bounty ${bountyTitle(byId, b.id)} open for work.`,
+        summary: `Bounty ${bountyTitle(byId, b.id)} funded — ${formatGnot(b.fundedUgnot)} GNOT held in escrow.`,
+      });
+    }
+    if (b.openedHeight > 0) {
+      dated.push({
+        kind: "bounty_opened",
+        height: b.openedHeight,
+        bountyId: b.id,
+        actor: b.owner,
+        summary: `Bounty ${bountyTitle(byId, b.id)} open for work.`,
+      });
+    }
+    if (b.closedHeight > 0) {
+      dated.push({
+        kind: "bounty_closed",
+        height: b.closedHeight,
+        bountyId: b.id,
+        actor: b.owner,
+        summary: `Bounty ${bountyTitle(byId, b.id)} closed.`,
       });
     }
   }

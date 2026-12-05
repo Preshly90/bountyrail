@@ -28,11 +28,21 @@ export const UGNOT_PER_GNOT = 1_000_000;
 // 2026-12-05). Gas wanted 8,000,000 covers every call with headroom; the
 // chain minimum gas price is 1 ugnot per 1000 gas, so the fee must be >=
 // gasWanted / 1000. Only gas actually used is charged; wanted is a cap.
-// Note: findBounty/findSubmission are linear scans, so gas grows slowly
-// with the number of bounties/submissions — re-measure if the
-// marketplace grows past a few hundred bounties.
-export const GAS_WANTED = 8_000_000;
-export const GAS_FEE_UGNOT = 8_000;
+// Phase 8 finding (measured live 2026-12-05): CreateBounty gas grows
+// ~164,000 per existing bounty (the realm appends to the `bounties`
+// slice, and the VM charges for the growing backing store) — a create
+// at N=25 bounties already uses 7,947,072 gas, and at N=26 it exceeds
+// the old 8,000,000 cap and fails (proven: a 20M-wanted create at N=26
+// committed at 8,110,669 gas). The cap is therefore raised to
+// 20,000,000, which covers creates to roughly N=100 at the measured
+// slope; fund/submit/release do not append to `bounties` and grow far
+// more slowly (the Phase 8 probe measures fund/submit at N=1 vs N=53).
+// This is a cap raise, not a fix for the linear growth: a future
+// refactor to a map-keyed store (or sharded bounty lists) is the real
+// answer past a few hundred bounties, and the Onyx block gas limit for
+// a 20M-wanted tx still needs confirming on testnet (Phase 9).
+export const GAS_WANTED = 20_000_000;
+export const GAS_FEE_UGNOT = 20_000;
 
 // gnoweb (realm browser). GnoScan is NOT cited anywhere: gnoscan.com is
 // a parked domain and no official explorer URL is published. Tx lookups

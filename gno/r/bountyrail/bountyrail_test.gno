@@ -7,6 +7,7 @@
 package bountyrail
 
 import (
+	"strings"
 	"testing"
 
 	"chain"
@@ -1125,5 +1126,204 @@ func TestRejectBlockedWhileDisputed(t *testing.T) {
 	}
 	if err := rejectContribution(reviewer, sid1, "also no"); err != errDisputed {
 		t.Fatalf("reject during dispute: expected errDisputed, got %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Phase 8 — Hardening: deadline enforcement, transition heights, list
+// helper, on-chain input bounds (blueprint §9)
+// ---------------------------------------------------------------------------
+
+// expireBounty seeds a bounty whose deadline is already behind the
+// chain: createBounty refuses a past deadline, so the expired state is
+// reached by construction (in production, by the chain passing the
+// deadline after creation). Deadline = now()-1 is expired whatever the
+// test machine's height is.
+func expireBounty(t *testing.T, caller address, status BountyStatus) int {
+	id := mustCreate(t, caller)
+	b := bounties[id-1]
+	b.Deadline = now() - 1
+	b.Status = status
+	return id
+}
+
+// TestSubmitRefusesExpiredBounty proves the Phase 8 deadline gate:
+// a bounty that is still nominally Open but past its deadline refuses
+// new submissions, and the refusal changes nothing.
+func TestSubmitRefusesExpiredBounty(t *testing.T) {
+	resetState()
+	id := expireBounty(t, owner, StatusOpen)
+	if _, err := submitContribution(dev, id, "bafyexample", "https://example.com/pr/1"); err != errDeadlinePassed {
+		t.Fatalf("submit to expired bounty: expected errDeadlinePassed, got %v", err)
+	}
+	if len(submissions) != 0 {
+		t.Fatalf("refused submit recorded a submission: %d", len(submissions))
+	}
+	if b := GetBounty(id); b.Status != StatusOpen {
+		t.Fatalf("refused submit changed bounty status: %s", b.Status)
+	}
+}
+
+// TestSubmitAcceptsLiveBounty is the positive half of the gate: a
+// bounty whose deadline is still in the future accepts work.
+func TestSubmitAcceptsLiveBounty(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	if _, err := submitContribution(dev, id, "bafyexample", "https://example.com/pr/1"); err != nil {
+		t.Fatalf("submit to live bounty failed: %v", err)
+	}
+}
+
+// TestOpenRefusesExpiredBounty proves opening a funded bounty whose
+// deadline already passed is refused: it would create a bounty nobody
+// can submit to. The owner can extend the deadline first (UpdateBounty
+// is allowed while Funded) and then open.
+func TestOpenRefusesExpiredBounty(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	if err := fundBounty(owner, id, exactFunding()); err != nil {
+		t.Fatalf("fundBounty failed: %v", err)
+	}
+	b := bounties[id-1]
+	b.Deadline = now() - 1
+	if err := openBounty(owner, id); err != errDeadlinePassed {
+		t.Fatalf("open expired bounty: expected errDeadlinePassed, got %v", err)
+	}
+	if b.Status != StatusFunded {
+		t.Fatalf("refused open changed bounty status: %s", b.Status)
+	}
+	// Extending the deadline unblocks the open.
+	if err := updateBounty(owner, id, b.Title, b.Description, b.Skills, b.Criteria, futureHeight); err != nil {
+		t.Fatalf("deadline extension failed: %v", err)
+	}
+	if err := openBounty(owner, id); err != nil {
+		t.Fatalf("open after deadline extension failed: %v", err)
+	}
+}
+
+// TestTransitionHeightsRecorded proves the Bounty record carries the
+// height of each lifecycle transition (Phase 8): funded, opened and
+// closed are dated on-chain, so the activity feed no longer has to
+// show them as undated status-derived events.
+func TestTransitionHeightsRecorded(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	b := GetBounty(id)
+	if b.FundedAt != 0 || b.OpenedAt != 0 || b.ClosedAt != 0 {
+		t.Fatalf("new bounty must have zero transition heights: %+v", b)
+	}
+	if err := fundBounty(owner, id, exactFunding()); err != nil {
+		t.Fatalf("fundBounty failed: %v", err)
+	}
+	b = GetBounty(id)
+	if b.FundedAt != now() {
+		t.Fatalf("FundedAt not recorded: got %d, now %d", b.FundedAt, now())
+	}
+	if b.OpenedAt != 0 || b.ClosedAt != 0 {
+		t.Fatalf("funding must not set opened/closed heights: %+v", b)
+	}
+	if err := openBounty(owner, id); err != nil {
+		t.Fatalf("openBounty failed: %v", err)
+	}
+	b = GetBounty(id)
+	if b.OpenedAt != now() {
+		t.Fatalf("OpenedAt not recorded: got %d, now %d", b.OpenedAt, now())
+	}
+	if b.ClosedAt != 0 {
+		t.Fatalf("opening must not set the closed height: %+v", b)
+	}
+	// Close from Open (no escrow held after a refund-free close path is
+	// impossible here — the bounty is funded — so close via refund
+	// instead: it returns the escrow and closes.
+	if err := closeBounty(owner, id); err != errEscrowHeld {
+		t.Fatalf("close funded bounty: expected errEscrowHeld, got %v", err)
+	}
+	// A draft bounty closed directly records ClosedAt and nothing else.
+	id2 := mustCreate(t, owner)
+	if err := closeBounty(owner, id2); err != nil {
+		t.Fatalf("close draft bounty failed: %v", err)
+	}
+	b2 := GetBounty(id2)
+	if b2.ClosedAt != now() {
+		t.Fatalf("ClosedAt not recorded: got %d, now %d", b2.ClosedAt, now())
+	}
+	if b2.FundedAt != 0 || b2.OpenedAt != 0 {
+		t.Fatalf("closing a draft must not set funded/opened heights: %+v", b2)
+	}
+}
+
+// TestListBountiesBounds proves the ListBounties read helper pages
+// correctly and clamps its bounds on-chain (Phase 8).
+func TestListBountiesBounds(t *testing.T) {
+	resetState()
+	for i := 0; i < 3; i++ {
+		mustCreate(t, owner)
+	}
+	page := ListBounties(0, 2)
+	if len(page) != 2 || page[0].ID != 1 || page[1].ID != 2 {
+		t.Fatalf("ListBounties(0,2) wrong page: %+v", page)
+	}
+	page = ListBounties(2, 10)
+	if len(page) != 1 || page[0].ID != 3 {
+		t.Fatalf("ListBounties(2,10) wrong page: %+v", page)
+	}
+	if page := ListBounties(5, 10); len(page) != 0 {
+		t.Fatalf("ListBounties past the end must be empty: %+v", page)
+	}
+	// limit <= 0 defaults to 10; limit > 100 caps at 100.
+	if page := ListBounties(-3, 0); len(page) != 3 {
+		t.Fatalf("ListBounties(-3,0) must clamp and return all 3: %+v", page)
+	}
+	if page := ListBounties(0, 500); len(page) != 3 {
+		t.Fatalf("ListBounties(0,500) must cap and return all 3: %+v", page)
+	}
+	// Returned values are copies: mutating one must not touch realm state.
+	page = ListBounties(0, 1)
+	page[0].Title = "tampered"
+	if b := GetBounty(1); b.Title == "tampered" {
+		t.Fatalf("ListBounties returned a live reference, not a copy")
+	}
+}
+
+// TestInputBoundsEnforcedOnChain proves every length bound the UI
+// enforces is also enforced by the realm (blueprint §9: "bound string
+// lengths"). A hostile caller bypassing the frontend gets the same
+// refusal — the UI is never the only check.
+func TestInputBoundsEnforcedOnChain(t *testing.T) {
+	resetState()
+	long := strings.Repeat("x", 1001)
+	// Create/update bounds: title 200, description/criteria 5000.
+	if _, err := createBounty(owner, strings.Repeat("t", 201), "d", "Gno", 100, futureHeight, "c", reviewer); err != errInputTooLong {
+		t.Fatalf("title 201 chars: expected errInputTooLong, got %v", err)
+	}
+	if _, err := createBounty(owner, "t", strings.Repeat("d", 5001), "Gno", 100, futureHeight, "c", reviewer); err != errInputTooLong {
+		t.Fatalf("description 5001 chars: expected errInputTooLong, got %v", err)
+	}
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	// Evidence bounds: hash 200, ref 500.
+	if _, err := submitContribution(dev, id, strings.Repeat("h", 201), "ref"); err != errInputTooLong {
+		t.Fatalf("evidence hash 201 chars: expected errInputTooLong, got %v", err)
+	}
+	if _, err := submitContribution(dev, id, "hash", strings.Repeat("r", 501)); err != errInputTooLong {
+		t.Fatalf("evidence ref 501 chars: expected errInputTooLong, got %v", err)
+	}
+	sid, err := submitContribution(dev, id, "bafyexample", "https://example.com/pr/1")
+	if err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	// Decision-reason bound: 1000 chars, on approve, reject and dispute.
+	if err := approveContribution(reviewer, sid, long); err != errInputTooLong {
+		t.Fatalf("approve reason 1001 chars: expected errInputTooLong, got %v", err)
+	}
+	if err := rejectContribution(reviewer, sid, long); err != errInputTooLong {
+		t.Fatalf("reject reason 1001 chars: expected errInputTooLong, got %v", err)
+	}
+	if err := rejectContribution(reviewer, sid, "not good enough"); err != nil {
+		t.Fatalf("reject failed: %v", err)
+	}
+	if _, err := openDispute(dev, sid, long); err != errInputTooLong {
+		t.Fatalf("dispute reason 1001 chars: expected errInputTooLong, got %v", err)
 	}
 }

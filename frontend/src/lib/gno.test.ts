@@ -1,8 +1,9 @@
 // Unit tests for the Gno read client (src/lib/gno.ts).
 // Fixtures are REAL payloads captured from local gnodev v1.8.1 (bounty #1,
-// created and updated by gnokey in the Phase 2 read/write probes), not
-// hand-written shapes — so the parsers are asserted against the chain's
-// actual wire format.
+// created and run through the full cycle by gnokey in the Phase 8 probe;
+// the ListBounties fixture holds all 65 bounties of that probe chain),
+// not hand-written shapes — so the parsers are asserted against the
+// chain's actual wire format.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
@@ -20,6 +21,7 @@ import {
   gnotToUgnot,
   isGnoAddress,
   parseBounty,
+  parseBountyList,
   parseDeveloperProfile,
   parseDispute,
   parseSettlement,
@@ -72,7 +74,7 @@ test("qeval GetBounty(1) fixture yields the bounty ObjectID", () => {
   );
 });
 
-test("parseBounty decodes the real qobject fixture (bounty #1, closed)", () => {
+test("parseBounty decodes the real qobject fixture (bounty #1, paid, Phase 8 probe)", () => {
   const payload = loadFixture("qobject-bounty1.json") as {
     value: { Fields: GnoTypedValue[] };
   };
@@ -80,19 +82,43 @@ test("parseBounty decodes the real qobject fixture (bounty #1, closed)", () => {
   assert.equal(b.id, 1);
   assert.equal(b.owner, "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5");
   assert.equal(b.reviewer, "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5");
-  assert.equal(b.title, "Fix the realm README (updated)");
-  assert.equal(b.description, "Update the realm README with Phase 2 status");
-  assert.deepEqual(b.skills, ["Gno", "Docs"]);
-  assert.equal(b.budgetUgnot, 100_000_000);
-  assert.equal(b.deadlineHeight, 200_000);
-  assert.equal(b.criteria, "README lists Phase 2 as done");
-  assert.equal(b.status, "closed");
+  assert.equal(b.title, "Phase 8 probe bounty");
+  assert.equal(b.description, "Probe bounty for the §9 security matrix");
+  assert.deepEqual(b.skills, ["gno", "testing"]);
+  assert.equal(b.budgetUgnot, 1_000_000);
+  assert.equal(b.deadlineHeight, 100_000);
+  assert.equal(b.criteria, "Ship a working demo");
+  assert.equal(b.status, "paid");
   assert.equal(b.fundedUgnot, 0);
-  assert.equal(b.createdHeight, 3);
+  assert.equal(b.createdHeight, 7);
+  // Phase 8 transition heights, recorded on-chain by the probe cycle.
+  assert.equal(b.fundedHeight, 9);
+  assert.equal(b.openedHeight, 11);
+  assert.equal(b.closedHeight, 0);
 });
 
 test("parseBounty rejects a wrong field count", () => {
-  assert.throws(() => parseBounty([]), /expected 12/);
+  assert.throws(() => parseBounty([]), /expected 15/);
+});
+
+test("parseBountyList decodes the real ListBounties fixture (65 bounties, Phase 8 probe)", async () => {
+  const payload = loadFixture("qeval-listbounties.json") as {
+    results: GnoTypedValue[];
+  };
+  assert.equal(payload.results.length, 1);
+  const list = await parseBountyList(payload.results[0]);
+  assert.equal(list.length, 65);
+  // Creation order: first element is bounty #1, last is bounty #65.
+  assert.equal(list[0].id, 1);
+  assert.equal(list[0].title, "Phase 8 probe bounty");
+  assert.equal(list[0].status, "paid");
+  assert.equal(list[64].id, 65);
+  assert.equal(list[64].title, "Phase 8 overturn bounty");
+  assert.equal(list[64].status, "paid");
+});
+
+test("parseBountyList rejects a result with no slice elements", async () => {
+  await assert.rejects(() => parseBountyList({}), /no slice elements/);
 });
 
 // --- Phase 3: Settlement / Submission parsers -----------------------------
@@ -285,6 +311,9 @@ function passportRecords(): {
       status: "paid",
       fundedUgnot: 0,
       createdHeight: 3,
+      fundedHeight: 5,
+      openedHeight: 7,
+      closedHeight: 0,
     },
     {
       id: 2,
@@ -299,6 +328,9 @@ function passportRecords(): {
       status: "approved",
       fundedUgnot: 1_000_000,
       createdHeight: 24,
+      fundedHeight: 25,
+      openedHeight: 26,
+      closedHeight: 0,
     },
   ];
   return { profile, settlements, submissions, bounties };

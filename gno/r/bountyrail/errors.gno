@@ -21,6 +21,8 @@ var (
 	errNoEvidence        = errors.New("an evidence hash or reference is required")
 	errDuplicateSubmission = errors.New("developer already has a live submission for this bounty")
 	errDisputed          = errors.New("bounty is disputed; settlement is locked")
+	// Phase 8 hardening errors.
+	errDeadlinePassed = errors.New("deadline has passed; submissions are closed")
 	// Phase 3 funding / escrow errors.
 	errNotEOA       = errors.New("funding must be sent directly by an EOA (maketx call)")
 	errBadFunding   = errors.New("funding must send exactly the bounty budget in ugnot")
@@ -28,4 +30,11 @@ var (
 	errAlreadyPaid  = errors.New("reward has already been released for this submission")
 	errEscrowHeld   = errors.New("bounty holds escrow; refund it before closing")
 	errSettlementNotFound = errors.New("settlement not found")
+	// Phase 6 dispute errors.
+	errDisputeNotFound = errors.New("dispute not found")
+	errNotDisputer     = errors.New("only the submission's developer may open a dispute")
+	errNotResolver     = errors.New("only the bounty owner may resolve a dispute")
+	errAlreadyDisputed = errors.New("a dispute is already open for this bounty")
+	errAlreadyApproved = errors.New("another submission is already approved for this bounty")
+	errEmptyReason      = errors.New("a reason is required")
 )
