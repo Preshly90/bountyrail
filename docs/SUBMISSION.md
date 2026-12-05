@@ -1,10 +1,12 @@
 # BountyRail — DoraHacks submission draft (Gnome Tavern Hackathon)
 
 Status: **DRAFT — prepared 2026-12-05, not yet submitted.** The realm is
-proven live on local gnodev (Phases 1–8) but **not yet deployed to Onyx
-testnet** — deployment waits on the deployer's Adena wallet address. The
-links marked ⏳ below are placeholders to fill in once deployment lands;
-nothing here claims a testnet state that does not exist yet.
+proven live on local gnodev (Phases 1–8) and **DEPLOYED to Onyx testnet
+2026-12-05 ~22:26 WAT** — `gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrail`,
+deploy tx `B7unlsQFrjneWwYpkaWzpmkTGrtQGDJ8MW/3CRoMhTE=` (height 1,651,406,
+gas used 113,908,725, `success:true`). The links marked ⏳ below are
+placeholders to fill in once the remaining steps land; nothing here
+claims a state that does not exist yet.
 
 Submission deadline: **Fri 18 Dec 2026 01:00 UTC (02:00 WAT)**.
 Hackathon page: https://dorahacks.io/hackathon/gnome-tavern/detail
@@ -89,7 +91,7 @@ The frontend makes it usable; it cannot override it.
 | Field | Value | Status |
 |---|---|---|
 | Public repo | https://github.com/Preshly90/bountyrail | ✅ Live (public, MIT), HEAD `e21638ec` |
-| Live deployment (Onyx testnet) | `https://latest.testnets.gno.land/r/<g1>/bountyrail` | ⏳ Pending — realm not yet deployed (waits on deployer Adena address) |
+| Live deployment (Onyx testnet) | `https://latest.testnets.gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrail` | ✅ Live — deployed 2026-12-05 ~22:26 WAT, tx `B7unlsQFrjneWwYpkaWzpmkTGrtQGDJ8MW/3CRoMhTE=` (height 1,651,406, gas 113,908,725, `success:true`); GetBountyCount = 0 at deploy |
 | Frontend demo | `https://<vercel-app>.vercel.app` | ⏳ Pending — deploys after the realm (env: `NEXT_PUBLIC_REALM_PATH`) |
 | Demo video | `https://youtu.be/<id>` | ⏳ Pending — script ready in `docs/DEMO_VIDEO_SCRIPT.md`, records after deployment |
 | Realm source | `gno/r/bountyrail/` in the repo | ✅ Live |

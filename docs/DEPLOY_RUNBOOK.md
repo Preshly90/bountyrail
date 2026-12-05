@@ -1,10 +1,17 @@
 # BountyRail — Onyx testnet deployment runbook
 
-Status: **ready to run, not yet run.** The realm is proven on local
-gnodev (Phases 1–8) and is **not deployed to Onyx**. This runbook is the
-mechanical checklist for the deployer — follow it top to bottom, record
-every tx hash, and stop at the first step that fails instead of
-improvising past it.
+Status: **DEPLOYED to Onyx 2026-12-05 ~22:26 WAT.** Deploy tx
+`B7unlsQFrjneWwYpkaWzpmkTGrtQGDJ8MW/3CRoMhTE=`
+(hex `07BBA796C405AE39DE5B062991A5B3A669131ABB5018327C316FF7091A0C8531`),
+height **1,651,406**, gas used **113,908,725** / wanted 125,000,000,
+`success:true`. Realm:
+`gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrail`
+(GetBountyCount = 0 at deploy, verified via the frontend's own lib).
+The deployer's key was deleted from the keybase immediately after the
+broadcast. The realm is proven on local gnodev (Phases 1–8) and is now
+live on Onyx. This runbook is the mechanical checklist for the deployer
+— follow it top to bottom, record every tx hash, and stop at the first
+step that fails instead of improvising past it.
 
 Toolchain: `gno` / `gnokey` / `gnodev` **v1.8.1** (in `~/.gno/bin`,
 `GNOROOT=$HOME/.gno/gno`). Network: Onyx testnet, chain ID `onyx-1`,
@@ -41,6 +48,14 @@ curl -s --max-time 20 "https://rpc.onyx.testnets.gno.land:443/consensus_params" 
 # The app's 20,000,000 gasWanted is 0.67% of a block — the Phase 8 open
 # question is RESOLVED. If this number ever comes back below 20,000,000,
 # STOP: the gas cap must be re-thought before deploying.
+#
+# DEPLOY GAS CORRECTION (measured live 2026-12-05, deploy tx at height
+# 1,651,406): deploying the package costs ~113.9M gas, NOT 20M. The 20M
+# figure was for per-bounty CALLS on an existing realm. For addpkg use
+# --gas-wanted 125000000 --gas-fee 200000ugnot. Onyx gas price is
+# 1ugnot/1000gas (auth/gasprice: gas 1000, price 1ugnot), so the fee
+# actually charged is ~119,604ugnot. A 20M-wanted deploy fails with
+# "gas used (113908725) exceeds tx's gas wanted (20000000)".
 ```
 
 ## 2. Dry-run the deployment (no broadcast)
@@ -54,14 +69,15 @@ gnokey maketx addpkg <key-name> \
   --pkgpath gno.land/r/<g1-address>/bountyrail \
   --remote https://rpc.onyx.testnets.gno.land:443 \
   --chainid onyx-1 \
-  --gas-wanted 20000000 \
-  --gas-fee 20000ugnot \
+  --gas-wanted 125000000 \
+  --gas-fee 200000ugnot \
   --simulate only
 ```
 
-- [ ] Simulation succeeds. Record the simulated gas used and the
+- [x] Simulation succeeds. Record the simulated gas used and the
       storage deposit it reports. The deployer's balance (step 0) must
-      cover deposit + fee with margin.
+      cover deposit + fee with margin. Measured 2026-12-05: gas used
+      113,908,735, suggested gas-wanted 119,604,172, fee 119,604ugnot.
 - [ ] If simulation fails, do not broadcast. Read the error, fix the
       cause (usually: wrong `--pkgpath`, stale realm code, or
       insufficient balance), and re-run the dry run.
@@ -77,22 +93,34 @@ gnokey maketx addpkg <key-name> \
   --pkgpath gno.land/r/<g1-address>/bountyrail \
   --remote https://rpc.onyx.testnets.gno.land:443 \
   --chainid onyx-1 \
-  --gas-wanted 20000000 \
-  --gas-fee 20000ugnot
+  --gas-wanted 125000000 \
+  --gas-fee 200000ugnot
 ```
 
-- [ ] Record the deploy tx hash, block height, and gas used.
+- [x] Record the deploy tx hash, block height, and gas used. Deployed
+      2026-12-05 ~22:26 WAT: tx
+      `B7unlsQFrjneWwYpkaWzpmkTGrtQGDJ8MW/3CRoMhTE=`, height 1,651,406,
+      gas used 113,908,725, `success:true`. Cost ~8.8 GNOT total
+      (deposit + fee); deployer balance after: 291,202,200ugnot.
 - [ ] Confirm the tx committed (`err` null) — check via the RPC:
       `curl "https://rpc.onyx.testnets.gno.land:443/tx?hash=0x<HEX>"`
       (tx hash as uppercase hex, no `0x` prefix in the raw hash).
 
 ## 4. Verify the deployment
 
-- [ ] gnoweb loads the realm:
+- [x] gnoweb loads the realm:
       `https://latest.testnets.gno.land/r/<g1-address>/bountyrail`
-      (renders counts; no user strings in output by design).
-- [ ] Realm reads work from the public RPC — run the frontend's own
-      verifier against Onyx:
+      (renders counts; no user strings in output by design). Verified
+      2026-12-05: the URL 302-redirects to
+      `https://onyx.testnets.gno.land:443/r/<g1-address>/bountyrail`
+      (HTTP 200, realm page renders).
+- [x] Realm reads work from the public RPC. NOTE:
+      `scripts/verify-phase8.ts` is built for the LOCAL probe state
+      (65 bounties, bounty #1 paid) and will FAIL on a fresh Onyx
+      deploy at "bounty #1 readable — bounty not found" — that error
+      itself proves the realm is deployed and answering (a missing
+      realm throws `RealmNotDeployedError` instead). For a fresh
+      deploy, check `GetBountyCount` directly via the frontend's lib:
       ```bash
       cd frontend
       NEXT_PUBLIC_GNO_RPC_URL=https://rpc.onyx.testnets.gno.land:443 \
@@ -102,6 +130,8 @@ gnokey maketx addpkg <key-name> \
       ```
       Expect: `GetBountyCount` returns 0, no `RealmNotDeployedError`.
       (The `--expect-missing` path must now FAIL — the realm exists.)
+      Verified 2026-12-05: `GetBountyCount = 0`, `listBounties = 0`,
+      chain onyx-1 @ height 1,651,436.
 - [ ] Record the deployed realm path, deploy tx hash, and height in
       `README.md` and `docs/SUBMISSION.md`.
 
@@ -166,4 +196,19 @@ NEXT_PUBLIC_GNOWEB_URL=https://latest.testnets.gno.land
   (`https://indexer.onyx.testnets.gno.land/graphql`).
 - Do not lower the 20M gas cap to "fit" a failure — if a 20M-wanted tx
   is refused on Onyx, record the exact error; the cap exists because
-  measured gas grows ~164,000 per existing bounty.
+  measured gas grows ~164,000 per existing bounty. (NOTE: the 20M cap
+  is for per-bounty CALLS. Deploying the package costs ~113.9M gas —
+  use gas-wanted 125,000,000 for addpkg; see the correction in step 1.)
+
+## Sandbox note (Skye's environment only)
+
+`gnokey`'s RPC client dials the target directly and ignores the
+egress proxy, so `gnokey maketx` / `gnokey query` fail from this
+sandbox with `tls: first record does not look like a TLS handshake`.
+The deploy only works through a local loopback reverse proxy that
+re-issues each request as HTTPS via the proxy
+(`/tmp/gno_rpc_proxy.py`, HTTP/1.1 keep-alive + retries; listens on
+127.0.0.1:26658, forwards to `https://rpc.onyx.testnets.gno.land:443`).
+Point `gnokey --remote` at `http://127.0.0.1:26658` in this sandbox.
+Only signed txs and public queries leave the machine; the key and
+passphrase never do.
