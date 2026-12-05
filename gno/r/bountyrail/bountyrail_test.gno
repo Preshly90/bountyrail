@@ -680,3 +680,58 @@ func TestReleaseBlockedWhenDisputed(cur realm, t *testing.T) {
 		t.Fatalf("release after dispute cleared failed: %v", err)
 	}
 }
+
+// ---------------------------------------------------------------------------
+// Phase 5 — Contribution Passport from settled work only
+// ---------------------------------------------------------------------------
+
+// TestProfileUpdatedOnSettlement proves the Passport record is
+// settlement-linked: approval alone earns nothing, rejection earns
+// nothing, and each verified release adds exactly one completed bounty
+// and exactly the budget to the developer's earned total.
+func TestProfileUpdatedOnSettlement(cur realm, t *testing.T) {
+	resetState()
+	testing.SetRealm(testing.NewUserRealm(owner))
+	sid := mustSubmitApproved(t, mustCreate(t, owner))
+	// Approval alone: the developer has submitted, but earned nothing.
+	p := GetDeveloperProfile(dev)
+	if p.Submissions != 1 || p.Completed != 0 || p.TotalEarned != 0 {
+		t.Fatalf("approval alone must not earn reputation: %+v", p)
+	}
+	testing.IssueCoins(cur.Address(), exactFunding())
+	if err := releaseReward(cur, sid); err != nil {
+		t.Fatalf("release failed: %v", err)
+	}
+	p = GetDeveloperProfile(dev)
+	if p.Completed != 1 || p.TotalEarned != 1000000 || p.Submissions != 1 {
+		t.Fatalf("profile after first settlement wrong: %+v", p)
+	}
+	// A second settled bounty accumulates exactly.
+	testing.IssueCoins(cur.Address(), exactFunding())
+	sid2 := mustSubmitApproved(t, mustCreate(t, owner))
+	if err := releaseReward(cur, sid2); err != nil {
+		t.Fatalf("second release failed: %v", err)
+	}
+	p = GetDeveloperProfile(dev)
+	if p.Completed != 2 || p.TotalEarned != 2000000 || p.Submissions != 2 {
+		t.Fatalf("profile after second settlement wrong: %+v", p)
+	}
+	// A rejected submission adds to Submissions only — never to the
+	// earned record.
+	id3 := mustCreate(t, owner)
+	fundAndOpen(t, id3)
+	if _, err := submitContribution(dev, id3, "hash", "ref"); err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	if err := rejectContribution(reviewer, 3, "not good enough"); err != nil {
+		t.Fatalf("reject failed: %v", err)
+	}
+	p = GetDeveloperProfile(dev)
+	if p.Submissions != 3 || p.Completed != 2 || p.TotalEarned != 2000000 {
+		t.Fatalf("rejection changed the earned record: %+v", p)
+	}
+	// Another developer's record is untouched.
+	if q := GetDeveloperProfile(other); q.Completed != 0 || q.TotalEarned != 0 || q.Submissions != 0 {
+		t.Fatalf("other developer's profile polluted: %+v", q)
+	}
+}

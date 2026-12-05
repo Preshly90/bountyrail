@@ -105,7 +105,14 @@ function base64ToUtf8(b64: string): string {
 /** Amino-encoded Gno TypedValue as returned by vm/qeval_json / qobject_json. */
 export interface GnoTypedValue {
   T?: { "@type"?: string; value?: string; ID?: string };
-  V?: { "@type"?: string; value?: string; ObjectID?: string; Hash?: string };
+  V?: {
+    "@type"?: string;
+    value?: string;
+    ObjectID?: string;
+    Hash?: string;
+    /** Inline struct fields — only on StructValue results. */
+    Fields?: GnoTypedValue[];
+  };
   /** Base64 little-endian int64; absent when the value is 0. */
   N?: string;
 }
@@ -533,6 +540,147 @@ export async function listSubmissionsForBounty(
 ): Promise<Submission[]> {
   const all = await listSubmissions(rpcUrl, realmPath);
   return all.filter((s) => s.bountyId === bountyId);
+}
+
+// ---------------------------------------------------------------------------
+// Developer profile / Contribution Passport (Phase 5)
+// ---------------------------------------------------------------------------
+
+export interface DeveloperProfile {
+  address: string;
+  /** Bounties completed and settled. */
+  completed: number;
+  /** Total ugnot earned from settled bounties. */
+  totalEarnedUgnot: number;
+  /** Total submissions made (any status). */
+  submissions: number;
+}
+
+/** Parse a DeveloperProfile from qobject_json Fields (positional, struct order):
+ * Address, Completed, TotalEarned, Submissions. */
+export function parseDeveloperProfile(fields: GnoTypedValue[]): DeveloperProfile {
+  if (fields.length !== 4) {
+    throw new GnoQueryError(
+      `unexpected DeveloperProfile shape: ${fields.length} fields, expected 4`,
+    );
+  }
+  const [address, completed, totalEarned, submissions] = fields;
+  return {
+    address: gnoStringValue(address),
+    completed: gnoIntValue(completed),
+    totalEarnedUgnot: gnoIntValue(totalEarned),
+    submissions: gnoIntValue(submissions),
+  };
+}
+
+/**
+ * The realm's Contribution Passport record for an address. A zero record
+ * is returned for addresses with no history.
+ *
+ * Two wire shapes (verified live against gnodev v1.8.1): a profile that
+ * exists in realm state comes back as a RefValue (resolve via qobject);
+ * a fresh zero record for an unknown address comes back as an inline
+ * StructValue whose Fields ride along in the qeval result.
+ */
+export async function getDeveloperProfile(
+  address: string,
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<DeveloperProfile> {
+  const results = await qevalJSON(
+    `GetDeveloperProfile("${address}")`,
+    rpcUrl,
+    realmPath,
+  );
+  if (results.length !== 1) {
+    throw new GnoQueryError(
+      `GetDeveloperProfile(${address}) returned ${results.length} results, expected 1`,
+    );
+  }
+  const v = results[0].V;
+  if (v?.["@type"] === "/gno.RefValue") {
+    const fields = await qobjectJSON(gnoObjectId(results[0]), rpcUrl);
+    return parseDeveloperProfile(fields);
+  }
+  if (v?.["@type"] === "/gno.StructValue") {
+    if (!v.Fields) {
+      throw new GnoQueryError(
+        `GetDeveloperProfile(${address}) returned an inline profile with no Fields`,
+      );
+    }
+    return parseDeveloperProfile(v.Fields);
+  }
+  throw new GnoQueryError(
+    `GetDeveloperProfile(${address}) returned an unexpected value shape: ${v?.["@type"] ?? "none"}`,
+  );
+}
+
+/** Gno bech32 addresses are "g1" + 38 lowercase alphanumeric chars. */
+export function isGnoAddress(address: string): boolean {
+  return /^g1[0-9a-z]{38}$/.test(address);
+}
+
+/** One settled contribution, with the records that prove it. */
+export interface PassportEntry {
+  settlement: Settlement;
+  /** The approved submission behind the payment (null if unreadable). */
+  submission: Submission | null;
+  /** The bounty that was completed (null if unreadable). */
+  bounty: Bounty | null;
+}
+
+/** A developer's Contribution Passport: the settlement-derived record. */
+export interface Passport {
+  profile: DeveloperProfile;
+  /** Settled contributions, newest first. Derived ONLY from settlements —
+   * a rejected or merely approved-but-unpaid submission never appears. */
+  entries: PassportEntry[];
+  /** The developer's disputed submissions (empty until Phase 6 disputes). */
+  disputedSubmissions: Submission[];
+}
+
+/**
+ * Join raw realm records into a Passport. Pure: the settlement list is
+ * the only source of earned reputation — submissions and bounties only
+ * enrich entries that already settled.
+ */
+export function buildPassport(
+  profile: DeveloperProfile,
+  settlements: Settlement[],
+  submissions: Submission[],
+  bounties: Bounty[],
+): Passport {
+  const entries: PassportEntry[] = settlements
+    .filter((s) => s.recipient === profile.address)
+    .sort((a, b) => b.id - a.id)
+    .map((settlement) => ({
+      settlement,
+      submission:
+        submissions.find((s) => s.id === settlement.submissionId) ?? null,
+      bounty: bounties.find((b) => b.id === settlement.bountyId) ?? null,
+    }));
+  const disputedSubmissions = submissions
+    .filter((s) => s.developer === profile.address && s.status === "disputed")
+    .sort((a, b) => b.id - a.id);
+  return { profile, entries, disputedSubmissions };
+}
+
+/**
+ * Read a developer's Passport from the realm. Entries derive only from
+ * settlements; the profile counters come from GetDeveloperProfile.
+ */
+export async function getPassport(
+  address: string,
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Passport> {
+  const [profile, settlements, submissions, bounties] = await Promise.all([
+    getDeveloperProfile(address, rpcUrl, realmPath),
+    listSettlements(rpcUrl, realmPath),
+    listSubmissions(rpcUrl, realmPath),
+    listBounties(rpcUrl, realmPath),
+  ]);
+  return buildPassport(profile, settlements, submissions, bounties);
 }
 
 // ---------------------------------------------------------------------------

@@ -9,6 +9,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  buildPassport,
   dateFromDeadlineHeight,
   deadlineHeightFromDate,
   extractRealmError,
@@ -17,10 +18,16 @@ import {
   gnoObjectId,
   gnoStringValue,
   gnotToUgnot,
+  isGnoAddress,
   parseBounty,
+  parseDeveloperProfile,
   parseSettlement,
   parseSubmission,
+  type Bounty,
+  type DeveloperProfile,
   type GnoTypedValue,
+  type Settlement,
+  type Submission,
 } from "./gno";
 
 const fixtures = join(dirname(fileURLToPath(import.meta.url)), "__fixtures__");
@@ -169,4 +176,221 @@ test("extractRealmError pulls the realm message out of a Gno log", () => {
     "caller is not the bounty owner",
   );
   assert.ok(extractRealmError(log)?.includes("InvalidPkgPathError"));
+});
+
+// --- Phase 5: Contribution Passport ----------------------------------------
+// The profile fixture is a REAL payload captured from local gnodev v1.8.1
+// after the Phase 5 live probe settled bounty #1 to dev A (1 GNOT) and
+// dev A had also submitted to bounty #2 — so the parser is asserted
+// against the chain's actual wire format, like parseSettlement above.
+
+test("parseDeveloperProfile decodes the real qobject fixture (dev A, 1 settled)", () => {
+  const payload = loadFixture("qobject-profile1.json") as {
+    value: { Fields: GnoTypedValue[] };
+  };
+  const p = parseDeveloperProfile(payload.value.Fields);
+  assert.equal(p.address, "g1pl9e73xddartey27gcm5asqyhfhswu89l44qun");
+  assert.equal(p.completed, 1);
+  assert.equal(p.totalEarnedUgnot, 1_000_000);
+  assert.equal(p.submissions, 2);
+});
+
+test("parseDeveloperProfile rejects a wrong field count", () => {
+  assert.throws(() => parseDeveloperProfile([]), /expected 4/);
+});
+
+test("isGnoAddress accepts probe addresses, rejects the rest", () => {
+  assert.ok(isGnoAddress("g1pl9e73xddartey27gcm5asqyhfhswu89l44qun"));
+  assert.ok(isGnoAddress("g1whhz2y8wl9s25f6cf3wakr2lgrm80ly5498cy3"));
+  assert.ok(!isGnoAddress("g1short"));
+  assert.ok(!isGnoAddress("0xDc8F2AcfF31d63F7E953D6Ad935C59Ea2B3011a9"));
+  assert.ok(!isGnoAddress(""));
+  assert.ok(!isGnoAddress("g1PL9E73XDDARTEY27GCM5ASQYHFHSWU89L44QUN"));
+});
+
+const DEV_A = "g1pl9e73xddartey27gcm5asqyhfhswu89l44qun";
+const DEV_B = "g1whhz2y8wl9s25f6cf3wakr2lgrm80ly5498cy3";
+const OWNER = "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5";
+
+function passportRecords(): {
+  profile: DeveloperProfile;
+  settlements: Settlement[];
+  submissions: Submission[];
+  bounties: Bounty[];
+} {
+  const profile: DeveloperProfile = {
+    address: DEV_A,
+    completed: 1,
+    totalEarnedUgnot: 1_000_000,
+    submissions: 2,
+  };
+  const settlements: Settlement[] = [
+    {
+      id: 1,
+      submissionId: 1,
+      bountyId: 1,
+      recipient: DEV_A,
+      amountUgnot: 1_000_000,
+      paidHeight: 23,
+    },
+  ];
+  const submissions: Submission[] = [
+    {
+      id: 1,
+      bountyId: 1,
+      developer: DEV_A,
+      evidenceHash: "bafyprobehash1",
+      evidenceRef: "https://example.invalid/evidence-1",
+      status: "approved",
+      reason: "meets all acceptance criteria",
+      createdHeight: 10,
+      decidedHeight: 12,
+    },
+    {
+      id: 2,
+      bountyId: 2,
+      developer: DEV_B,
+      evidenceHash: "bafyprobehash2",
+      evidenceRef: "https://example.invalid/evidence-2",
+      status: "rejected",
+      reason: "does not meet criteria",
+      createdHeight: 30,
+      decidedHeight: 32,
+    },
+    {
+      id: 3,
+      bountyId: 2,
+      developer: DEV_A,
+      evidenceHash: "bafyprobehash2b",
+      evidenceRef: "https://example.invalid/evidence-2b",
+      status: "approved",
+      reason: "meets all acceptance criteria",
+      createdHeight: 34,
+      decidedHeight: 36,
+    },
+  ];
+  const bounties: Bounty[] = [
+    {
+      id: 1,
+      owner: OWNER,
+      reviewer: OWNER,
+      title: "Phase 5 probe bounty",
+      description: "Probe: passport from settlement",
+      skills: ["Gno"],
+      budgetUgnot: 1_000_000,
+      deadlineHeight: 2_000_000,
+      criteria: "Settled work counts",
+      status: "paid",
+      fundedUgnot: 0,
+      createdHeight: 3,
+    },
+    {
+      id: 2,
+      owner: OWNER,
+      reviewer: OWNER,
+      title: "Phase 5 probe bounty 2",
+      description: "Probe: rejection earns nothing",
+      skills: ["Gno"],
+      budgetUgnot: 1_000_000,
+      deadlineHeight: 2_000_000,
+      criteria: "Rejected work does not count",
+      status: "approved",
+      fundedUgnot: 1_000_000,
+      createdHeight: 24,
+    },
+  ];
+  return { profile, settlements, submissions, bounties };
+}
+
+test("buildPassport shows only settled work — rejected and approved-unpaid never appear", () => {
+  const { profile, settlements, submissions, bounties } = passportRecords();
+  const passport = buildPassport(profile, settlements, submissions, bounties);
+  // Exactly one entry: the settled submission #1. The rejected #2 (dev B)
+  // and the approved-but-unpaid #3 (dev A) must not appear as reputation.
+  assert.equal(passport.entries.length, 1);
+  const entry = passport.entries[0];
+  assert.equal(entry.settlement.id, 1);
+  assert.equal(entry.settlement.amountUgnot, 1_000_000);
+  assert.equal(entry.submission?.id, 1);
+  assert.equal(entry.submission?.reason, "meets all acceptance criteria");
+  assert.equal(entry.submission?.evidenceRef, "https://example.invalid/evidence-1");
+  assert.equal(entry.bounty?.id, 1);
+  assert.equal(entry.bounty?.title, "Phase 5 probe bounty");
+  assert.equal(entry.bounty?.reviewer, OWNER);
+  // The entries' total matches the profile's earned total exactly.
+  const total = passport.entries.reduce((s, e) => s + e.settlement.amountUgnot, 0);
+  assert.equal(total, profile.totalEarnedUgnot);
+  assert.equal(passport.entries.length, profile.completed);
+  assert.deepEqual(passport.disputedSubmissions, []);
+});
+
+test("buildPassport accumulates multiple settlements and lists disputes separately", () => {
+  const { settlements, submissions, bounties } = passportRecords();
+  const profile2: DeveloperProfile = {
+    address: DEV_A,
+    completed: 2,
+    totalEarnedUgnot: 2_500_000,
+    submissions: 3,
+  };
+  const settlements2: Settlement[] = [
+    ...settlements,
+    {
+      id: 2,
+      submissionId: 4,
+      bountyId: 2,
+      recipient: DEV_A,
+      amountUgnot: 1_500_000,
+      paidHeight: 40,
+    },
+  ];
+  const submissions2: Submission[] = [
+    ...submissions,
+    {
+      id: 4,
+      bountyId: 2,
+      developer: DEV_A,
+      evidenceHash: "bafyprobehash2c",
+      evidenceRef: "https://example.invalid/evidence-2c",
+      status: "approved",
+      reason: "meets all acceptance criteria",
+      createdHeight: 37,
+      decidedHeight: 39,
+    },
+    {
+      id: 5,
+      bountyId: 1,
+      developer: DEV_A,
+      evidenceHash: "bafyprobehash1d",
+      evidenceRef: "https://example.invalid/evidence-1d",
+      status: "disputed",
+      reason: "",
+      createdHeight: 42,
+      decidedHeight: 0,
+    },
+  ];
+  const passport = buildPassport(profile2, settlements2, submissions2, bounties);
+  // Newest settlement first; totals match the profile exactly.
+  assert.deepEqual(
+    passport.entries.map((e) => e.settlement.id),
+    [2, 1],
+  );
+  assert.equal(
+    passport.entries.reduce((s, e) => s + e.settlement.amountUgnot, 0),
+    2_500_000,
+  );
+  // The disputed submission is listed as a dispute — never as an entry.
+  assert.deepEqual(
+    passport.disputedSubmissions.map((s) => s.id),
+    [5],
+  );
+  assert.ok(!passport.entries.some((e) => e.submission?.id === 5));
+  // Another developer's settlement never leaks into this passport.
+  const other = buildPassport(
+    { address: DEV_B, completed: 0, totalEarnedUgnot: 0, submissions: 1 },
+    settlements2,
+    submissions2,
+    bounties,
+  );
+  assert.equal(other.entries.length, 0);
+  assert.deepEqual(other.disputedSubmissions, []);
 });

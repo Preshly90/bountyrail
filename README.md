@@ -6,7 +6,7 @@ Decentralized contribution marketplace on [Gno.land](https://gno.land/) — proj
 
 Built for the **Gnome Tavern Hackathon** (DoraHacks). Solo entry by London Precious ([@preshly90](https://github.com/Preshly90)).
 
-> **Status: Phase 4 — Contributions (2026-12-05).** Submission records, evidence references and review + decision history are built, tested and proven live on local gnodev (full cycle: create → fund → open → submit → approve with reason → release, plus duplicate-submission refusal, unauthorized-approve refusal, reject-without-payment and resubmission after rejection). The realm is **not yet deployed to Onyx testnet** (waits on the deployer's Adena wallet — Phase 9), so the production marketplace shows an honest "not deployed yet" notice until then. No mocked chain data is presented as real.
+> **Status: Phase 5 — Reputation (2026-12-05).** The Contribution Passport is built, tested and proven live on local gnodev: the profile updates only on verified settlement (Completed / TotalEarned), and the Passport page shows only settled work with the submission and bounty behind each payment. The realm is **not yet deployed to Onyx testnet** (waits on the deployer's Adena wallet — Phase 9), so the production marketplace shows an honest "not deployed yet" notice until then. No mocked chain data is presented as real.
 
 ## Architecture
 
@@ -59,7 +59,7 @@ cd gno/r/bountyrail
 gno fmt ./... && gno lint ./... && gno test ./...
 ```
 
-10 tests, all passing (create/get, validation, non-owner update/close, owner update before work begins, submit requires open bounty + evidence, approve/reject authorization + double-approve refusal, reject doesn't pay or close, close blocked by pending submission, profile zero-record + submission counting). Phase 3 adds 11 more (21 total): exact funding opens the bounty; under/over/wrong-denom funding rejected; non-owner funding rejected; crossing happy path via a live `cur`; funding through an intermediate code realm rejected (the bypass test from the Gno docs); release validation + pays-once with real banker balances; refund exact + refusals (draft / non-owner / pending / approved); close refused while escrow is held.
+10 tests, all passing (create/get, validation, non-owner update/close, owner update before work begins, submit requires open bounty + evidence, approve/reject authorization + double-approve refusal, reject doesn't pay or close, close blocked by pending submission, profile zero-record + submission counting). Phase 3 adds 11 more (21 total): exact funding opens the bounty; under/over/wrong-denom funding rejected; non-owner funding rejected; crossing happy path via a live `cur`; funding through an intermediate code realm rejected (the bypass test from the Gno docs); release validation + pays-once with real banker balances; refund exact + refusals (draft / non-owner / pending / approved); close refused while escrow is held. Phase 4 adds 4 more (25 total): duplicate-submission rule, approve with reason, second approval refused, release blocked when disputed. Phase 5 adds 1 more (26 total): profile updated on settlement only — approval alone and rejection earn nothing, two settlements accumulate exactly.
 
 ## Frontend
 
@@ -68,10 +68,10 @@ cd frontend
 npm install
 npm run dev      # http://localhost:3000
 npm run build    # production build (verified: 11 routes, tsc clean)
-npm test         # 26 unit tests (tsx + node:test)
+npm test         # 31 unit tests (tsx + node:test)
 ```
 
-Pages (blueprint §8): `/` landing, `/bounties` marketplace, `/bounties/[id]` details, `/bounties/new` create form, `/dashboard` developer dashboard, `/passport/[address]` Contribution Passport, `/review/[id]` submission review, `/escrow` escrow dashboard. The review page is live from Phase 4; Dashboard and Passport still carry honest Phase 1 notices — their flows land in Phase 5; the escrow dashboard is live from Phase 3.
+Pages (blueprint §8): `/` landing, `/bounties` marketplace, `/bounties/[id]` details, `/bounties/new` create form, `/dashboard` developer dashboard, `/passport/[address]` Contribution Passport, `/review/[id]` submission review, `/escrow` escrow dashboard. The review page is live from Phase 4; the Passport is live from Phase 5; the escrow dashboard is live from Phase 3. The dashboard still carries its honest Phase 1 notice — its flows land in Phase 7.
 
 ### Phase 2 — Core bounty (2026-12-05)
 
@@ -98,6 +98,14 @@ Pages (blueprint §8): `/` landing, `/bounties` marketplace, `/bounties/[id]` de
 - **Verified live (local gnodev, fresh chain, full cycle on bounty #1, 1 GNOT budget — `/tmp/probe-phase4.sh`):** create tx `5glIt6r5jHsr8bhFTPp5C6uwSURD8OBjmxQTNPWUk/I=`; submit-to-draft rejected; fund exact + open; submit #1 (dev A) tx `71eYEQqZXmctSNSQPyu86b2Amo/JuP74odeKSPlj1w0=`; **duplicate submit by dev A rejected**; submit #2 (dev B); **unauthorized approve by dev B rejected** (only the configured reviewer can approve); reject #2 tx `0P1dHl14NSwlCBrNmyEX53L1+YlJHMt4RDhrC/hN7ew=` with reason "does not meet criteria" — bounty stayed `submitted`, **release of the rejected submission refused** (no payment, escrow untouched); resubmit by dev B after rejection → submission #3 (allowed); approve #1 tx `fjUxkjfV5PG4sqbmJIEfrvn6OgewOy9XtDqG4eLbB5k=` with reason "meets all acceptance criteria" → `approved`; **double-approve refused**; **second approval (#3) refused** (bounty decided); release tx `6X0+XkgORVeCBjiDO7L/v8UsI38EQ5fpZNrr2KFZUrw=` (height 23) → settlement #1 (submission #1, bounty #1, developer `g1pl9e73xddartey27gcm5asqyhfhswu89l44qun`, 1,000,000 ugnot, paid block 23), developer balance +1,000,000 exactly (9,999,999,691,000 → 10,000,000,691,000 ugnot), realm balance 1,000,000 → 0, bounty `paid`; **double-release refused**. Final counts: 1 bounty, 3 submissions, 1 settlement. `scripts/verify-phase4.ts` (same read code as the UI) passes 15/15 locally; Onyx `--expect-missing` passes (chain reachable at height 1,633,491, realm correctly not deployed). Realm tests 25/25, frontend tests 26/26, tsc clean, build passes, dev server smoke-tested 200 on `/`, `/bounties`, `/bounties/1`, `/bounties/new`, `/review/1`, `/escrow`, `/dashboard`.
 - **Note on gnodev state:** the fresh chain restarted for this probe holds only the Phase 4 probe state (bounty #1, submissions #1–3, settlement #1). The Phase 2/3 probe state was wiped by the restart — its evidence remains in this README and in `/tmp/probe-phase3.log`; nothing was lost that the repo doesn't already record. A second developer key `probe-dev2` (`g1whhz2y8wl9s25f6cf3wakr2lgrm80ly5498cy3`, password `probe1234`, funded 10 GNOT) was created for the two-developer probes.
 - **What Phase 5 needs:** `Contribution Passport` — derive a developer's record from **settled work only** (`GetSettlement` / `listSettlements`, never from submissions alone), showing completed bounties, amounts paid and the settlement heights; wire the `/passport/[address]` page to those reads and drop its Phase 1 notice.
+
+### Phase 5 — Reputation (2026-12-05)
+
+- **Realm fix (the gap Phase 5 closed):** `GetDeveloperProfile` existed since Phase 1, but `releaseReward` never updated `Completed` / `TotalEarned` — the profile only ever counted submissions, so a settled developer still showed zero earned. `releaseReward` now updates the recipient's profile (`Completed++`, `TotalEarned += budget`) in the same transaction as the settlement record, so the Passport is settlement-derived by construction: approval alone and rejection can never earn reputation (proven in `TestProfileUpdatedOnSettlement`).
+- **Reads (`src/lib/gno.ts`):** `parseDeveloperProfile` / `getDeveloperProfile` / `isGnoAddress` / `buildPassport` / `getPassport`. Two wire shapes (found live, not from docs): a profile that exists in realm state comes back as a RefValue (resolve via qobject); a fresh zero record for an unknown address comes back as an inline StructValue whose Fields ride along in the qeval result — `getDeveloperProfile` handles both, and the probe's first three "failures" were the probe helper not handling zero ints / the inline shape, not the realm. `buildPassport` is pure: entries derive ONLY from settlements (joined with their submission + bounty for the inspectable record); disputed submissions are listed separately, never as entries.
+- **Frontend (`app/passport/[address]/page.tsx`):** rewritten as a live client component (params-as-props pattern, same as the review page — `useParams` breaks the build's prerender). Stats (completed, rewards earned, submissions, disputes), an integrity check (profile totals vs the settlement list — a mismatch shows an amber warning, settlements authoritative), completed-work entries with bounty link, amount, paid height + estimated date, verifying reviewer, evidence link/hash and approval reason, plus a dispute-history section that is honestly empty until Phase 6. Invalid addresses get an error card instead of a realm query; the Phase 1 notice is gone.
+- **Verified live (local gnodev, fresh chain, full cycle — local probe script `probe-phase5.sh` + `scripts/verify-phase5.ts` 14/14):** bounty #1 (1 GNOT) settled to dev A → profile 1 completed / 1,000,000 ugnot earned / 1 submission; bounty #2: dev B rejected → profile 0 / 0 / 1; dev A approved-but-unpaid on bounty #2 → profile still 1 / 1,000,000 / 2 submissions; unknown address → zero profile. `getPassport(dev A)` returns exactly one entry (settlement #1, exact amount, submission #1 approved with reason, bounty "Phase 5 probe bounty", reviewer `_default`); `getPassport(dev B)` returns zero entries. Onyx `--expect-missing` passes (chain reachable at height 1,633,853, realm correctly not deployed). Realm tests 26/26, frontend tests 31/31, tsc clean, build passes, dev server smoke-tested 200 on `/`, `/bounties`, `/passport/<dev A>`, `/passport/<dev B>`, `/passport/notanaddress`, `/escrow`, `/dashboard`.
+- **What Phase 6 needs:** disputes — `OpenDispute` / `ResolveDispute` realm operations, the settlement lock already in place (`releaseReward` refuses while Disputed), dispute history feeding the Passport's dispute section.
 
 Environment (all public, no secrets):
 
@@ -143,7 +151,7 @@ cd gno/r/bountyrail && gnodev .
 2. ✅ **Core bounty** — create/browse/update/close against realm state (2026-12-05).
 3. ✅ **Funding & escrow** — safe funding verification, escrow accounting, one-time settlement (2026-12-05).
 4. ✅ **Contributions** — submissions, evidence references, review + decision history (2026-12-05).
-5. **Reputation** — Contribution Passport from settled work only.
+5. ✅ **Reputation** — Contribution Passport from settled work only (2026-12-05).
 6. **Disputes** — challenge process + settlement lock.
 7. **Integration** — Adena wallet, frontend↔realm, indexing.
 8. **Hardening** — edge-case tests, security review, responsive polish.

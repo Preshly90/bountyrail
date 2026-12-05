@@ -4,7 +4,10 @@
 // one-time settlement (blueprint §5, §9). Phase 4 implements submission
 // review: one live submission per developer per bounty, approve/reject
 // with a recorded reason, and the Phase 6 dispute seam on release.
-// The Contribution Passport settles in Phase 5; disputes in Phase 6.
+// Phase 5 wires the Contribution Passport to settlement: releaseReward
+// updates the developer's profile (Completed, TotalEarned) only on a
+// verified release, so the Passport derives from settled work alone.
+// Disputes land in Phase 6.
 //
 // Funding verification follows the documented Gno pattern
 // (docs/resources/effective-gno.md "Verifying inbound Coin payments" and
@@ -506,6 +509,13 @@ func releaseReward(cur realm, submissionID int) error {
 		Amount:       b.Budget,
 		PaidAt:       now(),
 	})
+	// Settlement-linked reputation (Phase 5): the developer's Passport
+	// record updates only here — on verified settlement, never on
+	// submission or approval alone. A rejected or merely approved (but
+	// unpaid) submission never touches Completed or TotalEarned.
+	p := getOrCreateProfile(s.Developer)
+	p.Completed++
+	p.TotalEarned += b.Budget
 	b.FundedAmount = 0
 	b.Status = StatusPaid
 	return nil
