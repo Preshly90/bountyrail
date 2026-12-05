@@ -6,14 +6,14 @@ Decentralized contribution marketplace on [Gno.land](https://gno.land/) — proj
 
 Built for the **Gnome Tavern Hackathon** (DoraHacks). Solo entry by London Precious ([@preshly90](https://github.com/Preshly90)).
 
-> **Status: Phase 1 — Foundation (2026-12-05).** The Next.js shell runs and the Gno realm compiles and tests locally. The frontend is **not yet connected** to the realm, no wallet is connected, and nothing has been deployed to testnet. No mocked chain data is presented as real — pages that will show on-chain state say so explicitly.
+> **Status: Phase 2 — Core bounty (2026-12-05).** Create / browse / update / close are wired to live realm state via the Onyx testnet RPC and local gnodev; writes go through Adena wallet signing. The realm is **not yet deployed to Onyx testnet** (waits on the deployer's Adena wallet — Phase 9), so the production marketplace shows an honest "not deployed yet" notice until then. No mocked chain data is presented as real.
 
 ## Architecture
 
 | Layer | Implementation |
 |---|---|
 | Frontend | Next.js 16 (App Router) + TypeScript + Tailwind v4 — `frontend/` |
-| Wallet | Adena (Phase 7) — [adena.app](https://adena.app/) |
+| Wallet | Adena extension — `@adena-wallet/sdk@0.1.3`, wired in Phase 2 ([adena.app](https://adena.app/)) |
 | On-chain logic | Gno realm — `gno/r/bountyrail/` |
 | Network | Gno.land **Onyx testnet** (chain ID `onyx-1`) |
 | Evidence storage | IPFS / content-addressed store (hash on-chain) — Phase 4 |
@@ -67,10 +67,28 @@ gno fmt ./... && gno lint ./... && gno test ./...
 cd frontend
 npm install
 npm run dev      # http://localhost:3000
-npm run build    # production build (verified: 11 routes, tsc + eslint clean)
+npm run build    # production build (verified: 11 routes, tsc clean)
+npm test         # 14 unit tests (tsx + node:test)
 ```
 
-Pages (blueprint §8): `/` landing, `/bounties` marketplace, `/bounties/[id]` details, `/bounties/new` create form, `/dashboard` developer dashboard, `/passport/[address]` Contribution Passport, `/review/[id]` submission review, `/escrow` escrow dashboard. Every page carries a Phase 1 notice where live data is still pending. The create form is real UI but its submit is disabled until the realm's `CreateBounty` call is wired in Phase 2.
+Pages (blueprint §8): `/` landing, `/bounties` marketplace, `/bounties/[id]` details, `/bounties/new` create form, `/dashboard` developer dashboard, `/passport/[address]` Contribution Passport, `/review/[id]` submission review, `/escrow` escrow dashboard. Dashboard, Passport, review and escrow still carry honest Phase 1 notices — their flows land in Phases 3–5.
+
+### Phase 2 — Core bounty (2026-12-05)
+
+- **Reads (`src/lib/gno.ts`):** raw Tendermint RPC `abci_query` — `vm/qeval_json` for `GetBountyCount()` / `GetBounty(id)` (Amino TypedValues: ints are base64 little-endian int64, `N` omitted when 0; structs come back as RefValues) and `vm/qobject_json` for the struct fields in declaration order. `listBounties()` is 1 + 2N calls (count, then qeval + qobject per bounty); a `ListBounties` realm helper is a known Phase 8 optimisation. A missing realm surfaces as `RealmNotDeployedError` (Gno's `InvalidPkgPathError` / "package not found") and the marketplace says so instead of showing sample data.
+- **Deadlines are block heights** (Gno has no wall-clock API). The UI converts with the chain's measured block time (Onyx ≈ 3.4 s/block, measured live; falls back to 3.4 s) plus a 30-block safety margin, and displays the estimated date next to the height.
+- **Writes (`src/lib/adena.ts` + `src/components/WalletProvider.tsx`):** Adena extension via the official SDK — connect, network switch/add for `onyx-1`, then `TransactionBuilder` + `broadcastTransaction({ broadcastType: COMMIT })` with a standard `/vm.m_call` MsgCall (`caller`, `send: ""`, `max_deposit: ""`, `pkg_path`, `func`, `args`). Gas proven on local gnodev: create 2,904,089, update 3,248,801, close 3,038,411 — the app uses gasWanted 5,000,000, fee 5,000 ugnot (chain minimum is 1 ugnot per 1000 gas). Create → poll `GetBountyCount` until it moves, then navigate to the new bounty; update/close → poll `GetBounty` until the change is visible. Realm errors (e.g. "caller is not the bounty owner") are surfaced from `deliver_tx`.
+- **Verified live:** `scripts/verify-phase2.ts` runs the same read code against a chain — local gnodev: count 2, both bounties read back (fresh draft #2 "Add a ListBounties realm helper", 50 GNOT, created tx `7/G/M8ZBm80SY5MBCU5Y9MEv9xSABjl4Auz9CBhhDNw=`; closed #1), `getBounty(999999)` fails closed with "bounty not found". Onyx testnet: chain reachable at height 1,632,797, realm correctly reported not deployed. Tests use the real captured gnodev payloads as fixtures (`src/lib/__fixtures__/`). Production build passes (11 routes); dev server smoke-tested 200 on `/`, `/bounties`, `/bounties/new`, `/bounties/2` with the Phase 2 badge and Connect Adena in the header.
+- **Still blocked:** testnet deployment waits on the user's own Adena wallet address (realm deploys under `gno.land/r/<his g1>/bountyrail`); the Adena click-through in a real browser cannot be tested from this sandbox (no extension) — the identical MsgCall is proven via `gnokey maketx call`, and the UI's message builders are asserted equal to it in tests. No wallet was created and no faucet funds claimed for the user.
+
+Environment (all public, no secrets):
+
+```bash
+NEXT_PUBLIC_GNO_RPC_URL=https://rpc.onyx.testnets.gno.land:443   # or http://localhost:26657 for gnodev
+NEXT_PUBLIC_GNO_CHAIN_ID=onyx-1                                  # or dev
+NEXT_PUBLIC_REALM_PATH=gno.land/r/bountyrail/bountyrail          # or gno.land/r/<g1>/bountyrail on Onyx
+NEXT_PUBLIC_GNOWEB_URL=https://latest.testnets.gno.land
+```
 
 ## Toolchain setup
 
@@ -104,7 +122,7 @@ cd gno/r/bountyrail && gnodev .
 ## Roadmap (blueprint §10)
 
 1. ✅ **Foundation** — repo, Next.js shell, realm skeleton, toolchain. Exit: frontend runs; realm compiles locally.
-2. **Core bounty** — create/browse/update/close against realm state.
+2. ✅ **Core bounty** — create/browse/update/close against realm state (2026-12-05).
 3. **Funding & escrow** — safe funding verification, escrow accounting, one-time settlement.
 4. **Contributions** — submissions, evidence references, review + decision history.
 5. **Reputation** — Contribution Passport from settled work only.

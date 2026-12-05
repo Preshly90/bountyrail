@@ -1,0 +1,484 @@
+// Read client for the BountyRail realm: raw Tendermint RPC queries, no
+// indexer, no mock data. The realm is the authority; this module only
+// translates its on-chain representation into TypeScript values.
+//
+// How a realm value reaches the browser (verified against gnodev v1.8.1
+// and the Gno source, gno.land/pkg/sdk/vm):
+//   1. `vm/qeval_json` with data "<realmPath>.<expr>" returns
+//      {"results":[...]} where each result is an Amino-encoded Gno
+//      TypedValue. A primitive int arrives as {T:{value:"32"|"1024"},
+//      N:"<base64 little-endian int64>"} — N is omitted when the value is 0.
+//      A string arrives as {T:{value:"16"},V:{value:"..."}}.
+//      A struct arrives as a RefValue {T:{ID:"...Bounty"},
+//      V:{ObjectID:"<hash>:<n>",Hash:"..."}} — a reference, not the data.
+//   2. `vm/qobject_json` with data "<ObjectID>" returns the struct's fields
+//      in declaration order: {"value":{"@type":"/gno.StructValue",
+//      "Fields":[...]}}.
+// Field order follows the Bounty struct in gno/r/bountyrail/bountyrail.gno:
+//   ID, Owner, Reviewer, Title, Description, Skills, Budget, Deadline,
+//   Criteria, Status, FundedAmount, CreatedAt.
+import {
+  GNOWEB_URL,
+  GNO_CHAIN_ID,
+  GNO_RPC_URL,
+  REALM_PATH,
+  UGNOT_PER_GNOT,
+} from "./config";
+
+export type BountyStatus =
+  | "draft"
+  | "funded"
+  | "open"
+  | "submitted"
+  | "approved"
+  | "paid"
+  | "closed"
+  | "disputed";
+
+export interface Bounty {
+  id: number;
+  owner: string;
+  reviewer: string;
+  title: string;
+  description: string;
+  skills: string[];
+  /** Budget in ugnot (1 GNOT = 1_000_000 ugnot). */
+  budgetUgnot: number;
+  /** Deadline as a block height (Gno has no wall-clock API). */
+  deadlineHeight: number;
+  criteria: string;
+  status: BountyStatus;
+  fundedUgnot: number;
+  createdHeight: number;
+}
+
+/** The realm path is not deployed on the connected chain yet. */
+export class RealmNotDeployedError extends Error {
+  constructor(realmPath: string) {
+    super(
+      `Realm ${realmPath} is not deployed on this network yet. ` +
+        `The bounty flows need the realm at ${realmPath} — ` +
+        `see ${GNOWEB_URL.replace(/\/$/, "")}/r/bountyrail/bountyrail for the local dev realm.`,
+    );
+    this.name = "RealmNotDeployedError";
+  }
+}
+
+/** A realm call failed on-chain (e.g. "bounty not found"). */
+export class GnoQueryError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "GnoQueryError";
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Encoding helpers (browser-safe: no Node Buffer)
+// ---------------------------------------------------------------------------
+
+function hexEncode(text: string): string {
+  const bytes = new TextEncoder().encode(text);
+  let out = "";
+  for (const b of bytes) out += b.toString(16).padStart(2, "0");
+  return out;
+}
+
+function base64ToBytes(b64: string): Uint8Array {
+  const bin =
+    typeof atob === "function"
+      ? atob(b64)
+      : Buffer.from(b64, "base64").toString("binary");
+  const bytes = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+  return bytes;
+}
+
+function base64ToUtf8(b64: string): string {
+  const bytes = base64ToBytes(b64);
+  return new TextDecoder().decode(bytes);
+}
+
+// ---------------------------------------------------------------------------
+// Gno TypedValue parsing (shapes verified against live gnodev responses)
+// ---------------------------------------------------------------------------
+
+/** Amino-encoded Gno TypedValue as returned by vm/qeval_json / qobject_json. */
+export interface GnoTypedValue {
+  T?: { "@type"?: string; value?: string; ID?: string };
+  V?: { "@type"?: string; value?: string; ObjectID?: string; Hash?: string };
+  /** Base64 little-endian int64; absent when the value is 0. */
+  N?: string;
+}
+
+/** Decode a Gno int/int64 TypedValue. Missing N means 0 (amino omits zeros). */
+export function gnoIntValue(tv: GnoTypedValue): number {
+  if (!tv.N) return 0;
+  const bytes = base64ToBytes(tv.N);
+  if (bytes.length !== 8) {
+    throw new GnoQueryError(
+      `unexpected int encoding: ${tv.N} (${bytes.length} bytes, expected 8)`,
+    );
+  }
+  const v = new DataView(bytes.buffer).getBigInt64(0, true);
+  if (v > BigInt(Number.MAX_SAFE_INTEGER) || v < BigInt(Number.MIN_SAFE_INTEGER)) {
+    throw new GnoQueryError(`int value ${v} exceeds JS safe integer range`);
+  }
+  return Number(v);
+}
+
+/** Decode a Gno string / address / status TypedValue. */
+export function gnoStringValue(tv: GnoTypedValue): string {
+  return tv.V?.value ?? "";
+}
+
+/** ObjectID of a RefValue result, e.g. "04819cac...:79". */
+export function gnoObjectId(tv: GnoTypedValue): string {
+  const id = tv.V?.ObjectID;
+  if (!id) throw new GnoQueryError("expected a RefValue with an ObjectID");
+  return id;
+}
+
+// ---------------------------------------------------------------------------
+// Raw ABCI queries
+// ---------------------------------------------------------------------------
+
+const RPC_TIMEOUT_MS = 20_000;
+
+interface AbciResponseBase {
+  Error: { "@type": string } | null;
+  Data: string;
+  Log: string;
+}
+
+async function abciQuery(
+  path: "vm/qeval_json" | "vm/qobject_json",
+  data: string,
+  rpcUrl: string = GNO_RPC_URL,
+): Promise<AbciResponseBase> {
+  const url =
+    `${rpcUrl.replace(/\/$/, "")}/abci_query` +
+    `?path=${encodeURIComponent(`"${path}"`)}` +
+    `&data=0x${hexEncode(data)}`;
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), RPC_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch(url, { signal: ctrl.signal });
+  } catch (err) {
+    throw new GnoQueryError(
+      `cannot reach the Gno RPC at ${rpcUrl}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!res.ok) {
+    throw new GnoQueryError(`Gno RPC answered HTTP ${res.status} for ${path}`);
+  }
+  const json = (await res.json()) as {
+    result?: { response?: { ResponseBase?: AbciResponseBase } };
+    error?: { message?: string };
+  };
+  if (json.error) {
+    throw new GnoQueryError(`Gno RPC error: ${json.error.message ?? "unknown"}`);
+  }
+  const base = json.result?.response?.ResponseBase;
+  if (!base) throw new GnoQueryError(`Gno RPC returned no response for ${path}`);
+  if (base.Error) {
+    const type = base.Error["@type"] ?? "";
+    const log = base.Log ?? "";
+    if (
+      type === "/vm.InvalidPkgPathError" ||
+      log.includes("package not found")
+    ) {
+      throw new RealmNotDeployedError(REALM_PATH);
+    }
+    // The Log carries the readable realm error, e.g. "bounty not found".
+    const detail = extractRealmError(log) ?? type;
+    throw new GnoQueryError(detail);
+  }
+  return base;
+}
+
+/** Pull the realm's own error text out of a Gno error log. */
+export function extractRealmError(log: string): string | null {
+  const m = log.match(/format:"([^"]+)"/);
+  if (m) return m[1];
+  const m2 = log.match(/--= Error =--\s*Data:\s*([^\n]+)/);
+  if (m2) return m2[1].trim();
+  return log.trim() || null;
+}
+
+async function qevalJSON(
+  expression: string,
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<GnoTypedValue[]> {
+  const base = await abciQuery("vm/qeval_json", `${realmPath}.${expression}`, rpcUrl);
+  const parsed = JSON.parse(base64ToUtf8(base.Data)) as {
+    results?: GnoTypedValue[];
+  };
+  return parsed.results ?? [];
+}
+
+async function qobjectJSON(
+  objectId: string,
+  rpcUrl: string = GNO_RPC_URL,
+): Promise<GnoTypedValue[]> {
+  const base = await abciQuery("vm/qobject_json", objectId, rpcUrl);
+  const parsed = JSON.parse(base64ToUtf8(base.Data)) as {
+    value?: { Fields?: GnoTypedValue[] };
+  };
+  const fields = parsed.value?.Fields;
+  if (!fields) throw new GnoQueryError(`object ${objectId} has no fields`);
+  return fields;
+}
+
+// ---------------------------------------------------------------------------
+// Realm reads
+// ---------------------------------------------------------------------------
+
+/** Parse a Bounty from qobject_json Fields (positional, struct order). */
+export function parseBounty(fields: GnoTypedValue[]): Bounty {
+  if (fields.length !== 12) {
+    throw new GnoQueryError(
+      `unexpected Bounty shape: ${fields.length} fields, expected 12`,
+    );
+  }
+  const [
+    id,
+    owner,
+    reviewer,
+    title,
+    description,
+    skills,
+    budget,
+    deadline,
+    criteria,
+    status,
+    funded,
+    created,
+  ] = fields;
+  return {
+    id: gnoIntValue(id),
+    owner: gnoStringValue(owner),
+    reviewer: gnoStringValue(reviewer),
+    title: gnoStringValue(title),
+    description: gnoStringValue(description),
+    skills: gnoStringValue(skills)
+      .split(",")
+      .map((s) => s.trim())
+      .filter(Boolean),
+    budgetUgnot: gnoIntValue(budget),
+    deadlineHeight: gnoIntValue(deadline),
+    criteria: gnoStringValue(criteria),
+    status: gnoStringValue(status) as BountyStatus,
+    fundedUgnot: gnoIntValue(funded),
+    createdHeight: gnoIntValue(created),
+  };
+}
+
+export async function getBountyCount(
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<number> {
+  const results = await qevalJSON("GetBountyCount()", rpcUrl, realmPath);
+  if (results.length !== 1) {
+    throw new GnoQueryError(
+      `GetBountyCount returned ${results.length} results, expected 1`,
+    );
+  }
+  return gnoIntValue(results[0]);
+}
+
+export async function getBounty(
+  id: number,
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Bounty> {
+  const results = await qevalJSON(`GetBounty(${id})`, rpcUrl, realmPath);
+  if (results.length !== 1) {
+    throw new GnoQueryError(
+      `GetBounty(${id}) returned ${results.length} results, expected 1`,
+    );
+  }
+  const objectId = gnoObjectId(results[0]);
+  const fields = await qobjectJSON(objectId, rpcUrl);
+  return parseBounty(fields);
+}
+
+/**
+ * All bounties, newest first. Reads are 1 + 2N RPC calls (count, then
+ * qeval + qobject per bounty); fine at hackathon scale, and a
+ * ListBounties realm helper is a known Phase 8 optimisation.
+ */
+export async function listBounties(
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Bounty[]> {
+  const count = await getBountyCount(rpcUrl, realmPath);
+  if (count === 0) return [];
+  const ids = Array.from({ length: count }, (_, i) => i + 1);
+  const out: Bounty[] = [];
+  // Small batches to stay gentle on the public RPC.
+  for (let i = 0; i < ids.length; i += 5) {
+    const batch = await Promise.all(
+      ids.slice(i, i + 5).map((id) =>
+        getBounty(id, rpcUrl, realmPath).catch((err) => {
+          // A single unreadable bounty must not blank the marketplace.
+          console.warn(`skipping bounty ${id}:`, err);
+          return null;
+        }),
+      ),
+    );
+    for (const b of batch) if (b) out.push(b);
+  }
+  return out.sort((a, b) => b.id - a.id);
+}
+
+// ---------------------------------------------------------------------------
+// Chain info + block-height deadlines
+// ---------------------------------------------------------------------------
+
+export interface ChainInfo {
+  chainId: string;
+  height: number;
+}
+
+/** Current height + chain ID from the RPC /status endpoint. */
+export async function getChainInfo(
+  rpcUrl: string = GNO_RPC_URL,
+): Promise<ChainInfo> {
+  const ctrl = new AbortController();
+  const timer = setTimeout(() => ctrl.abort(), RPC_TIMEOUT_MS);
+  let res: Response;
+  try {
+    res = await fetch(`${rpcUrl.replace(/\/$/, "")}/status`, {
+      signal: ctrl.signal,
+    });
+  } catch (err) {
+    throw new GnoQueryError(
+      `cannot reach the Gno RPC at ${rpcUrl}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  } finally {
+    clearTimeout(timer);
+  }
+  if (!res.ok) throw new GnoQueryError(`Gno RPC /status answered HTTP ${res.status}`);
+  const json = (await res.json()) as {
+    result?: {
+      node_info?: { network?: string };
+      sync_info?: { latest_block_height?: string };
+    };
+  };
+  const height = Number(json.result?.sync_info?.latest_block_height ?? 0);
+  const chainId = json.result?.node_info?.network ?? "";
+  if (!height) throw new GnoQueryError("Gno RPC /status returned no height");
+  return { chainId, height };
+}
+
+/** Onyx averages ~3.4s/block (measured 2026-12-05: 3.38s over 10 blocks). */
+export const DEFAULT_BLOCK_TIME_SECONDS = 3.4;
+/** Safety margin so a deadline survives block-time estimation error. */
+export const DEADLINE_SAFETY_BLOCKS = 30;
+
+async function blockTimeAt(
+  rpcUrl: string,
+  height: number,
+): Promise<number | null> {
+  const res = await fetch(
+    `${rpcUrl.replace(/\/$/, "")}/block?height=${height}`,
+  );
+  if (!res.ok) return null;
+  const json = (await res.json()) as {
+    result?: { block?: { header?: { time?: string } } };
+  };
+  const t = json.result?.block?.header?.time;
+  return t ? Date.parse(t) : null;
+}
+
+/** Mean block time over the last 10 blocks; falls back to the measured default. */
+export async function estimateBlockTimeSeconds(
+  rpcUrl: string = GNO_RPC_URL,
+): Promise<number> {
+  try {
+    const { height } = await getChainInfo(rpcUrl);
+    if (height < 11) return DEFAULT_BLOCK_TIME_SECONDS;
+    const [t2, t1] = await Promise.all([
+      blockTimeAt(rpcUrl, height),
+      blockTimeAt(rpcUrl, height - 10),
+    ]);
+    if (t2 === null || t1 === null || t2 <= t1) return DEFAULT_BLOCK_TIME_SECONDS;
+    const secs = (t2 - t1) / 1000 / 10;
+    if (!Number.isFinite(secs) || secs <= 0 || secs > 60) {
+      return DEFAULT_BLOCK_TIME_SECONDS;
+    }
+    return secs;
+  } catch {
+    return DEFAULT_BLOCK_TIME_SECONDS;
+  }
+}
+
+/** Block height that corresponds to a wall-clock deadline. */
+export function deadlineHeightFromDate(
+  date: Date,
+  currentHeight: number,
+  blockTimeSeconds: number = DEFAULT_BLOCK_TIME_SECONDS,
+): number {
+  const secondsAhead = (date.getTime() - Date.now()) / 1000;
+  if (secondsAhead <= 0) {
+    throw new Error("deadline must be in the future");
+  }
+  return (
+    currentHeight +
+    Math.ceil(secondsAhead / blockTimeSeconds) +
+    DEADLINE_SAFETY_BLOCKS
+  );
+}
+
+/** Estimated wall-clock date for a block-height deadline. */
+export function dateFromDeadlineHeight(
+  deadlineHeight: number,
+  currentHeight: number,
+  blockTimeSeconds: number = DEFAULT_BLOCK_TIME_SECONDS,
+): Date {
+  const ms = (deadlineHeight - currentHeight) * blockTimeSeconds * 1000;
+  return new Date(Date.now() + ms);
+}
+
+// ---------------------------------------------------------------------------
+// Money + polling helpers
+// ---------------------------------------------------------------------------
+
+export function gnotToUgnot(gnot: number): number {
+  const ugnot = Math.round(gnot * UGNOT_PER_GNOT);
+  if (!Number.isFinite(ugnot) || ugnot <= 0) {
+    throw new Error("budget must be a positive number of GNOT");
+  }
+  return ugnot;
+}
+
+export function formatGnot(ugnot: number): string {
+  const whole = Math.trunc(ugnot / UGNOT_PER_GNOT);
+  const frac = ugnot % UGNOT_PER_GNOT;
+  if (frac === 0) return `${whole}`;
+  return `${whole}.${String(frac).padStart(6, "0").replace(/0+$/, "")}`;
+}
+
+export function isExpectedChain(chainId: string): boolean {
+  return chainId === GNO_CHAIN_ID;
+}
+
+/** Poll `fn` until `check` passes or the timeout elapses (for tx follow-up reads). */
+export async function pollUntil<T>(
+  fn: () => Promise<T>,
+  check: (value: T) => boolean,
+  { timeoutMs = 30_000, intervalMs = 2_000 }: { timeoutMs?: number; intervalMs?: number } = {},
+): Promise<T> {
+  const deadline = Date.now() + timeoutMs;
+  let last: T = await fn();
+  while (!check(last)) {
+    if (Date.now() > deadline) return last;
+    await new Promise((r) => setTimeout(r, intervalMs));
+    last = await fn();
+  }
+  return last;
+}

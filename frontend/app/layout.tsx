@@ -2,6 +2,7 @@ import type { Metadata } from "next";
 import { Geist, Geist_Mono } from "next/font/google";
 import Link from "next/link";
 import "./globals.css";
+import { WalletConnect, WalletProvider } from "../src/components/WalletProvider";
 
 const geistSans = Geist({
   variable: "--font-geist-sans",
@@ -33,6 +34,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
       className={`${geistSans.variable} ${geistMono.variable} h-full antialiased`}
     >
       <body className="flex min-h-full flex-col bg-zinc-950 text-zinc-100">
+        <WalletProvider>
         <header className="border-b border-zinc-800">
           <div className="mx-auto flex max-w-6xl items-center justify-between px-4 py-4">
             <Link href="/" className="text-xl font-bold tracking-tight">
@@ -48,8 +50,11 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
                   {item.label}
                 </Link>
               ))}
-              <span className="ml-2 hidden rounded-full border border-amber-400/40 bg-amber-400/10 px-2.5 py-1 text-xs font-medium text-amber-300 sm:inline">
-                Phase 1 — testnet soon
+              <span className="ml-2 hidden rounded-full border border-emerald-400/40 bg-emerald-400/10 px-2.5 py-1 text-xs font-medium text-emerald-300 sm:inline">
+                Phase 2 — realm-connected
+              </span>
+              <span className="ml-2">
+                <WalletConnect />
               </span>
             </nav>
           </div>
@@ -66,6 +71,7 @@ export default function RootLayout({ children }: LayoutProps<"/">) {
             <span>Contribution Passport · Transparent escrow · No token</span>
           </div>
         </footer>
+        </WalletProvider>
       </body>
     </html>
   );

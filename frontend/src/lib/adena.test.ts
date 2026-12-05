@@ -1,0 +1,89 @@
+// Unit tests for the Adena message builders (src/lib/adena.ts).
+// The builders produce the exact MsgCall values that were proven against
+// local gnodev with `gnokey maketx call` in the Phase 2 probes — same
+// function names, same argument order, same types. Signing itself needs
+// the Adena extension and cannot run in Node; it is covered by the
+// manual browser check in scripts/verify-phase2.ts notes.
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import {
+  GAS_FEE_UGNOT,
+  GAS_WANTED,
+  buildCloseBountyCall,
+  buildCreateBountyCall,
+  buildMsgCall,
+  buildUpdateBountyCall,
+} from "./adena";
+
+const CALLER = "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5";
+const REALM = "gno.land/r/bountyrail/bountyrail";
+
+test("gas constants cover the proven usage and the chain minimum price", () => {
+  // Proven on gnodev: create 2,904,089 gas, update 3,248,801, close 3,038,411.
+  assert.ok(GAS_WANTED >= 3_500_000, "gas wanted must cover the largest proven call");
+  // Chain minimum gas price is 1 ugnot per 1000 gas.
+  assert.ok(GAS_FEE_UGNOT >= GAS_WANTED / 1000, "fee must meet the chain minimum");
+});
+
+test("buildMsgCall produces a /vm.m_call message matching the gnokey probe", () => {
+  const msg = buildMsgCall(CALLER, "GetBountyCount", []);
+  assert.equal(msg.type, "/vm.m_call");
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.caller, CALLER);
+  assert.equal(v.send, "");
+  assert.equal(v.max_deposit, "");
+  assert.equal(v.pkg_path, REALM);
+  assert.equal(v.func, "GetBountyCount");
+  assert.deepEqual(v.args, []);
+});
+
+test("buildCreateBountyCall matches the proven gnokey invocation", () => {
+  const msg = buildCreateBountyCall(CALLER, {
+    title: "Fix the realm README",
+    description: "Update the realm README with Phase 2 status",
+    skills: "Gno, Docs",
+    budgetUgnot: 100_000_000,
+    deadlineHeight: 100_000,
+    criteria: "README lists Phase 2 as done",
+    reviewer: CALLER,
+  });
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.func, "CreateBounty");
+  assert.deepEqual(v.args, [
+    "Fix the realm README",
+    "Update the realm README with Phase 2 status",
+    "Gno, Docs",
+    "100000000",
+    "100000",
+    "README lists Phase 2 as done",
+    CALLER,
+  ]);
+});
+
+test("buildUpdateBountyCall matches the realm's UpdateBounty signature", () => {
+  const msg = buildUpdateBountyCall(CALLER, {
+    id: 1,
+    title: "Fix the realm README (updated)",
+    description: "Update the realm README with Phase 2 status",
+    skills: "Gno, Docs",
+    criteria: "README lists Phase 2 as done",
+    deadlineHeight: 200_000,
+  });
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.func, "UpdateBounty");
+  assert.deepEqual(v.args, [
+    "1",
+    "Fix the realm README (updated)",
+    "Update the realm README with Phase 2 status",
+    "Gno, Docs",
+    "README lists Phase 2 as done",
+    "200000",
+  ]);
+});
+
+test("buildCloseBountyCall matches the realm's CloseBounty signature", () => {
+  const msg = buildCloseBountyCall(CALLER, 1);
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.func, "CloseBounty");
+  assert.deepEqual(v.args, ["1"]);
+});
