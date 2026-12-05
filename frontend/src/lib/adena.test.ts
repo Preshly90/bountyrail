@@ -11,7 +11,11 @@ import {
   GAS_WANTED,
   buildCloseBountyCall,
   buildCreateBountyCall,
+  buildFundBountyCall,
   buildMsgCall,
+  buildOpenBountyCall,
+  buildRefundBountyCall,
+  buildReleaseRewardCall,
   buildUpdateBountyCall,
 } from "./adena";
 
@@ -19,8 +23,12 @@ const CALLER = "g1jg8mtutu9khhfwc4nxmuhcpftf0pajdhfvsqf5";
 const REALM = "gno.land/r/bountyrail/bountyrail";
 
 test("gas constants cover the proven usage and the chain minimum price", () => {
-  // Proven on gnodev: create 2,904,089 gas, update 3,248,801, close 3,038,411.
-  assert.ok(GAS_WANTED >= 3_500_000, "gas wanted must cover the largest proven call");
+  // Proven on gnodev (Phase 2 + Phase 3 probes): create 3,519,269,
+  // update 3,248,801, close 3,038,411, fund 4,139,216, open 3,470,887,
+  // submit 4,287,465, approve 4,047,420, refund 4,142,270, release
+  // 5,183,156 — the release is the binding call and exceeded the old
+  // 5,000,000 cap, so the wanted value must clear it with headroom.
+  assert.ok(GAS_WANTED >= 6_000_000, "gas wanted must cover the proven release cost with headroom");
   // Chain minimum gas price is 1 ugnot per 1000 gas.
   assert.ok(GAS_FEE_UGNOT >= GAS_WANTED / 1000, "fee must meet the chain minimum");
 });
@@ -86,4 +94,43 @@ test("buildCloseBountyCall matches the realm's CloseBounty signature", () => {
   const v = msg.value as unknown as Record<string, unknown>;
   assert.equal(v.func, "CloseBounty");
   assert.deepEqual(v.args, ["1"]);
+});
+
+test("buildMsgCall carries an explicit send amount when given", () => {
+  const msg = buildMsgCall(CALLER, "FundBounty", ["1"], REALM, "1000000ugnot");
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.send, "1000000ugnot");
+});
+
+test("buildFundBountyCall attaches exactly the budget in ugnot", () => {
+  const msg = buildFundBountyCall(CALLER, 2, 1_000_000);
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.func, "FundBounty");
+  assert.deepEqual(v.args, ["2"]);
+  assert.equal(v.send, "1000000ugnot");
+  assert.equal(v.pkg_path, REALM);
+});
+
+test("buildOpenBountyCall matches the realm's OpenBounty signature", () => {
+  const msg = buildOpenBountyCall(CALLER, 2);
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.func, "OpenBounty");
+  assert.deepEqual(v.args, ["2"]);
+  assert.equal(v.send, "");
+});
+
+test("buildReleaseRewardCall matches the realm's ReleaseReward signature", () => {
+  const msg = buildReleaseRewardCall(CALLER, 1);
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.func, "ReleaseReward");
+  assert.deepEqual(v.args, ["1"]);
+  assert.equal(v.send, "");
+});
+
+test("buildRefundBountyCall matches the realm's RefundBounty signature", () => {
+  const msg = buildRefundBountyCall(CALLER, 2);
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.func, "RefundBounty");
+  assert.deepEqual(v.args, ["2"]);
+  assert.equal(v.send, "");
 });

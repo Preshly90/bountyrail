@@ -19,12 +19,20 @@ export const REALM_PATH =
 // Gno.land's smallest unit: 1 GNOT = 1_000_000 ugnot.
 export const UGNOT_PER_GNOT = 1_000_000;
 
-// Gas for realm calls, verified against local gnodev (v1.8.1):
-// CreateBounty used 2,904,089 gas, UpdateBounty 3,248,801, CloseBounty
-// 3,038,411. Gas wanted 5,000,000 leaves headroom; the chain minimum gas
-// price is 1 ugnot per 1000 gas, so the fee must be >= gasWanted / 1000.
-export const GAS_WANTED = 5_000_000;
-export const GAS_FEE_UGNOT = 5_000;
+// Gas for realm calls, measured against local gnodev (v1.8.1, Phase 2 +
+// Phase 3 probes): create 3,519,269, update 3,248,801, close 3,038,411,
+// fund 4,139,216, open 3,470,887, submit 4,287,465, approve 4,047,420,
+// refund 4,142,270, release 5,183,156. The release is the most expensive
+// call (banker send + settlement record) and EXCEEDS the old 5,000,000
+// cap — a release broadcast at 5M fails with "out of gas" (proven live
+// 2026-12-05). Gas wanted 8,000,000 covers every call with headroom; the
+// chain minimum gas price is 1 ugnot per 1000 gas, so the fee must be >=
+// gasWanted / 1000. Only gas actually used is charged; wanted is a cap.
+// Note: findBounty/findSubmission are linear scans, so gas grows slowly
+// with the number of bounties/submissions — re-measure if the
+// marketplace grows past a few hundred bounties.
+export const GAS_WANTED = 8_000_000;
+export const GAS_FEE_UGNOT = 8_000;
 
 // gnoweb (realm browser) and the tx indexer. GnoScan is NOT cited anywhere:
 // gnoscan.com is a parked domain and no official explorer URL is published.

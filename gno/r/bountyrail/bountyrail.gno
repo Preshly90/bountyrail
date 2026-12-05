@@ -1,10 +1,21 @@
 // Package bountyrail is the BountyRail contribution marketplace realm.
 //
-// Phase 1 skeleton: state types and the full operation surface from the
-// blueprint (§7) with authorization and state-transition validation.
-// Funding verification, escrow accounting and one-time settlement land in
-// Phase 3; submission review logic lands in Phase 4; the Contribution
-// Passport settles in Phase 5; disputes in Phase 6.
+// Phase 3 implements funding verification, escrow accounting and
+// one-time settlement (blueprint §5, §9). Submission review logic lands
+// in Phase 4; the Contribution Passport settles in Phase 5; disputes in
+// Phase 6.
+//
+// Funding verification follows the documented Gno pattern
+// (docs/resources/effective-gno.md "Verifying inbound Coin payments" and
+// gno-security-guide.md §5.5): a funding call must come directly from an
+// EOA — cur.Previous().IsUserCall() — and the attached send envelope,
+// unsafe.OriginSend(), must equal exactly the bounty budget in ugnot.
+// With a direct EOA caller the -send coins are guaranteed to have landed
+// at this realm's address, so OriginSend and receipt agree. IsUser() is
+// NOT used: it accepts maketx-run ephemeral realms, which can consume
+// the envelope before calling us and bypass the check. Payment flow is
+// push-only (no transferFrom exists in Gno); the OriginSend check +
+// IsUserCall guard is the only pattern available.
 //
 // Caller identity follows current Gno convention: crossing functions read
 // the caller from cur.Previous().Address() (see docs/resources/
@@ -21,7 +32,10 @@ import (
 	"strconv"
 	"strings"
 
+	"chain"
+	"chain/banker"
 	"chain/runtime"
+	"chain/runtime/unsafe"
 )
 
 // ---------------------------------------------------------------------------
@@ -87,6 +101,18 @@ type Submission struct {
 	DecidedAt    int64 // block height at decision
 }
 
+// Settlement is the on-chain record of one escrow release. It is the
+// idempotency guard for one-time settlement: a second release for the
+// same submission is refused because this record already exists.
+type Settlement struct {
+	ID           int
+	SubmissionID int
+	BountyID     int
+	Recipient    address // the approved developer who was paid
+	Amount       int64   // ugnot released
+	PaidAt       int64   // block height at release
+}
+
 // DeveloperProfile is the Contribution Passport record for one developer.
 // It is updated only after verified approval + settlement (Phase 5).
 type DeveloperProfile struct {
@@ -102,6 +128,7 @@ type DeveloperProfile struct {
 
 var bounties []*Bounty
 var submissions []*Submission
+var settlements []*Settlement
 var profiles []*DeveloperProfile
 
 // ---------------------------------------------------------------------------
@@ -124,6 +151,15 @@ func findSubmission(id int) (*Submission, error) {
 		}
 	}
 	return nil, errSubmissionNotFound
+}
+
+func findSettlement(submissionID int) (*Settlement, error) {
+	for _, st := range settlements {
+		if st.SubmissionID == submissionID {
+			return st, nil
+		}
+	}
+	return nil, errSettlementNotFound
 }
 
 func findProfile(addr address) *DeveloperProfile {
@@ -239,6 +275,12 @@ func closeBounty(caller address, id int) error {
 	if hasPendingSubmission(id) {
 		return errPendingSubmission
 	}
+	// A bounty holding escrow cannot be closed: closing would strand the
+	// funds in the realm with no payout path. The owner must refund the
+	// escrow first (RefundBounty), which closes the bounty.
+	if b.FundedAmount > 0 {
+		return errEscrowHeld
+	}
 	b.Status = StatusClosed
 	return nil
 }
@@ -329,6 +371,142 @@ func rejectContribution(caller address, submissionID int, reason string) error {
 }
 
 // ---------------------------------------------------------------------------
+// Funding and escrow (Phase 3)
+// ---------------------------------------------------------------------------
+
+// fundBounty moves a Draft bounty to Funded once the owner has sent
+// exactly the budget. `sent` is the send envelope the crossing wrapper
+// read with unsafe.OriginSend() — the wrapper also enforces the direct
+// EOA caller guard (see FundBounty), which is what makes the envelope a
+// proof of receipt: with a direct EOA caller the -send coins are
+// guaranteed to have landed at this realm's address.
+//
+// Exactness is deliberate: underpayment, overpayment and wrong
+// denominations are all rejected before any state changes, so the escrow
+// always holds exactly Budget ugnot — never dust, never a shortfall —
+// and no funds are ever locked in the realm by a malformed funding tx.
+func fundBounty(caller address, id int, sent chain.Coins) error {
+	b, err := findBounty(id)
+	if err != nil {
+		return err
+	}
+	if b.Owner != caller {
+		return errNotOwner
+	}
+	if b.Status != StatusDraft {
+		return errBadStatus
+	}
+	if len(sent) != 1 || sent[0].Denom != "ugnot" || sent[0].Amount != b.Budget {
+		return errBadFunding
+	}
+	b.FundedAmount = b.Budget
+	b.Status = StatusFunded
+	return nil
+}
+
+// openBounty moves a Funded bounty to Open so developers can submit work.
+// Only the owner may open it, and only from Funded.
+func openBounty(caller address, id int) error {
+	b, err := findBounty(id)
+	if err != nil {
+		return err
+	}
+	if b.Owner != caller {
+		return errNotOwner
+	}
+	if b.Status != StatusFunded {
+		return errBadStatus
+	}
+	b.Status = StatusOpen
+	return nil
+}
+
+// releaseReward pays the escrowed budget to the approved developer of a
+// submission, exactly once. The caller is not restricted: the payment can
+// only ever go to the submission's developer, and the settlement record
+// plus the bounty moving to Paid make a second release impossible — so
+// there is no griefing angle in letting anyone trigger it.
+//
+// The payout uses a RealmSend banker bound to the live cur: it spends
+// from the realm's own escrow balance (the funded ugnot sitting in the
+// realm account). The banker is constructed fresh inside this call and
+// never stored, so no spending capability outlives the transaction.
+func releaseReward(cur realm, submissionID int) error {
+	s, err := findSubmission(submissionID)
+	if err != nil {
+		return err
+	}
+	if s.Status != SubApproved {
+		return errNotApproved
+	}
+	if _, err := findSettlement(submissionID); err == nil {
+		return errAlreadyPaid
+	}
+	b, err := findBounty(s.BountyID)
+	if err != nil {
+		return err
+	}
+	if b.Status != StatusApproved {
+		return errBadStatus
+	}
+	if b.FundedAmount != b.Budget {
+		return errBadStatus
+	}
+	bk := banker.NewBanker(banker.BankerTypeRealmSend, cur)
+	bk.SendCoins(cur.Address(), s.Developer, chain.NewCoins(chain.NewCoin("ugnot", b.Budget)))
+	settlements = append(settlements, &Settlement{
+		ID:           len(settlements) + 1,
+		SubmissionID: s.ID,
+		BountyID:     b.ID,
+		Recipient:    s.Developer,
+		Amount:       b.Budget,
+		PaidAt:       now(),
+	})
+	b.FundedAmount = 0
+	b.Status = StatusPaid
+	return nil
+}
+
+// refundBounty returns the escrow to the owner and closes the bounty.
+// It is the only way to unwind a funded bounty: closing a bounty that
+// holds escrow is refused (see closeBounty), so funds can never be
+// stranded in the realm.
+//
+// Allowed only while no payout is owed: a pending submission means work
+// is in flight, and an approved submission means the developer must be
+// paid via ReleaseReward instead. Rejected submissions do not block a
+// refund.
+func refundBounty(cur realm, id int) error {
+	caller := cur.Previous().Address()
+	b, err := findBounty(id)
+	if err != nil {
+		return err
+	}
+	if b.Owner != caller {
+		return errNotOwner
+	}
+	if b.Status != StatusFunded && b.Status != StatusOpen && b.Status != StatusSubmitted {
+		return errBadStatus
+	}
+	if hasPendingSubmission(id) {
+		return errPendingSubmission
+	}
+	for _, s := range submissions {
+		if s.BountyID == id && s.Status == SubApproved {
+			return errBadStatus
+		}
+	}
+	if b.FundedAmount <= 0 {
+		return errBadStatus
+	}
+	bk := banker.NewBanker(banker.BankerTypeRealmSend, cur)
+	bk.SendCoins(cur.Address(), b.Owner, chain.NewCoins(chain.NewCoin("ugnot", b.FundedAmount)))
+	b.FundedAmount = 0
+	b.Status = StatusClosed
+	return nil
+}
+
+// ---------------------------------------------------------------------------
 // Crossing functions (transaction entry points)
 // ---------------------------------------------------------------------------
 
@@ -381,6 +559,48 @@ func RejectContribution(cur realm, submissionID int, reason string) {
 	}
 }
 
+// FundBounty funds a Draft bounty with exactly its budget in ugnot.
+//
+// Payment verification (see the package comment): the caller must be a
+// direct EOA — cur.Previous().IsUserCall() — so the -send coins attached
+// to this transaction are guaranteed to have landed at this realm's
+// address, and unsafe.OriginSend() is then a proof of receipt, not just
+// a claim. A code realm or maketx-run script in between would fail the
+// guard, so it cannot pass the check with coins it kept for itself.
+func FundBounty(cur realm, id int) {
+	if !cur.Previous().IsUserCall() {
+		panic(errNotEOA)
+	}
+	if err := fundBounty(cur.Previous().Address(), id, unsafe.OriginSend()); err != nil {
+		panic(err)
+	}
+}
+
+// OpenBounty opens a Funded bounty for submissions.
+func OpenBounty(cur realm, id int) {
+	if err := openBounty(cur.Previous().Address(), id); err != nil {
+		panic(err)
+	}
+}
+
+// ReleaseReward releases the escrowed budget to the approved developer
+// of a submission, exactly once. Anyone may trigger it: the payment can
+// only go to that developer, and the settlement record makes a second
+// release impossible.
+func ReleaseReward(cur realm, submissionID int) {
+	if err := releaseReward(cur, submissionID); err != nil {
+		panic(err)
+	}
+}
+
+// RefundBounty returns the escrow to the bounty owner and closes the
+// bounty. Refused while a submission is pending or approved.
+func RefundBounty(cur realm, id int) {
+	if err := refundBounty(cur, id); err != nil {
+		panic(err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Read-only queries
 // ---------------------------------------------------------------------------
@@ -413,6 +633,20 @@ func GetSubmissionCount() int {
 	return len(submissions)
 }
 
+// GetSettlement returns the settlement record for a submission.
+func GetSettlement(submissionID int) Settlement {
+	st, err := findSettlement(submissionID)
+	if err != nil {
+		panic(err)
+	}
+	return *st
+}
+
+// GetSettlementCount returns the number of escrow releases recorded so far.
+func GetSettlementCount() int {
+	return len(settlements)
+}
+
 // GetDeveloperProfile returns the Contribution Passport record for an
 // address. A zero record is returned for developers with no history yet.
 func GetDeveloperProfile(addr address) DeveloperProfile {
@@ -434,7 +668,7 @@ func Render(path string) string {
 	var sb strings.Builder
 	sb.WriteString("# BountyRail\n\n")
 	sb.WriteString("Proof of Work. Proof of Contribution. Fair Rewards.\n\n")
-	sb.WriteString("Bounties: " + strconv.Itoa(len(bounties)) + " · Submissions: " + strconv.Itoa(len(submissions)) + "\n")
+	sb.WriteString("Bounties: " + strconv.Itoa(len(bounties)) + " · Submissions: " + strconv.Itoa(len(submissions)) + " · Settled: " + strconv.Itoa(len(settlements)) + "\n")
 	return sb.String()
 }
 

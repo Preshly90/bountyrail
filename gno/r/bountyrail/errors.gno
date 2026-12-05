@@ -20,4 +20,11 @@ var (
 	errNotOpen           = errors.New("bounty is not open for submissions")
 	errNoEvidence        = errors.New("an evidence hash or reference is required")
 	errDisputed          = errors.New("bounty is disputed; settlement is locked")
+	// Phase 3 funding / escrow errors.
+	errNotEOA       = errors.New("funding must be sent directly by an EOA (maketx call)")
+	errBadFunding   = errors.New("funding must send exactly the bounty budget in ugnot")
+	errNotApproved  = errors.New("submission is not approved")
+	errAlreadyPaid  = errors.New("reward has already been released for this submission")
+	errEscrowHeld   = errors.New("bounty holds escrow; refund it before closing")
+	errSettlementNotFound = errors.New("settlement not found")
 )

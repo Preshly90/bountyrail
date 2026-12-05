@@ -10,6 +10,8 @@ import { shortAddress, useWallet } from "../../../src/components/WalletProvider"
 import { TX_INDEXER_URL, REALM_PATH, realmWebUrl } from "../../../src/lib/config";
 import {
   buildCloseBountyCall,
+  buildFundBountyCall,
+  buildOpenBountyCall,
   buildUpdateBountyCall,
   callRealm,
   ensureNetwork,
@@ -88,6 +90,8 @@ export default function BountyDetailPage({
   const isOwner = !!address && !!bounty && address === bounty.owner;
   const canUpdate =
     isOwner && !!bounty && (bounty.status === "draft" || bounty.status === "funded");
+  const canFund = isOwner && !!bounty && bounty.status === "draft";
+  const canOpen = isOwner && !!bounty && bounty.status === "funded";
   const canClose =
     isOwner &&
     !!bounty &&
@@ -144,6 +148,60 @@ export default function BountyDetailPage({
       );
       setTxHash(result.hash);
       await refreshAfter("Update", (b) => b.title === t && b.deadlineHeight === deadlineHeight);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onFund() {
+    if (!bounty || !address || id === null) return;
+    if (
+      !window.confirm(
+        `Fund bounty #${id} with the full budget of ${formatGnot(bounty.budgetUgnot)} GNOT? ` +
+          `The coins travel with this transaction and are held in escrow by the realm until an approved submission is paid (or you refund it).`,
+      )
+    )
+      return;
+    setActionError(null);
+    setActionMsg(null);
+    setTxHash(null);
+    setBusy(true);
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildFundBountyCall(address, id, bounty.budgetUgnot),
+      );
+      setTxHash(result.hash);
+      await refreshAfter(
+        "Fund",
+        (b) => b.status === "funded" && b.fundedUgnot === bounty.budgetUgnot,
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function onOpen() {
+    if (!bounty || !address || id === null) return;
+    if (
+      !window.confirm(
+        `Open bounty #${id} for submissions? It is already funded in full (${formatGnot(bounty.budgetUgnot)} GNOT in escrow).`,
+      )
+    )
+      return;
+    setActionError(null);
+    setActionMsg(null);
+    setTxHash(null);
+    setBusy(true);
+    try {
+      await ensureNetwork();
+      const result = await callRealm(buildOpenBountyCall(address, id));
+      setTxHash(result.hash);
+      await refreshAfter("Open", (b) => b.status === "open");
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
     } finally {
@@ -273,8 +331,12 @@ export default function BountyDetailPage({
               {formatGnot(bounty.budgetUgnot)} GNOT
             </p>
             <p className="mt-1 text-sm text-zinc-400">
-              Budget · funded {formatGnot(bounty.fundedUgnot)} GNOT so far.
-              Funding and escrow land in Phase 3.
+              Budget · funded {formatGnot(bounty.fundedUgnot)} GNOT so far.{" "}
+              {bounty.status === "draft"
+                ? "Not funded yet — the owner funds the full budget to open this bounty."
+                : bounty.status === "funded"
+                  ? "Funded in full — the reward is held in escrow by the realm until it opens."
+                  : "Funded in full — the reward is held in escrow by the realm until an approved submission is paid, once."}
             </p>
             <Link
               href={`/review/${bounty.id}`}
@@ -299,9 +361,47 @@ export default function BountyDetailPage({
           <h2 className="font-semibold">Owner actions</h2>
           <p className="mt-1 text-sm text-zinc-400">
             You own this bounty. Updates are allowed only before work begins;
-            closing is refused while a submission is pending.
+            closing is refused while a submission is pending or escrow is held.
           </p>
 
+          {(canFund || canOpen) && (
+            <div className="mt-4 flex flex-wrap items-center gap-3 rounded-lg border border-emerald-400/30 bg-emerald-400/5 px-4 py-3">
+              {canFund ? (
+                <>
+                  <p className="text-sm text-zinc-300">
+                    This bounty is a draft. Fund it with the full budget of{" "}
+                    <span className="font-medium text-emerald-300">
+                      {formatGnot(bounty.budgetUgnot)} GNOT
+                    </span>{" "}
+                    — the coins are held in escrow by the realm.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void onFund()}
+                    disabled={busy}
+                    className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
+                  >
+                    {busy ? "Working…" : `Fund ${formatGnot(bounty.budgetUgnot)} GNOT`}
+                  </button>
+                </>
+              ) : (
+                <>
+                  <p className="text-sm text-zinc-300">
+                    Funded in full ({formatGnot(bounty.fundedUgnot)} GNOT in
+                    escrow). Open it to accept submissions.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void onOpen()}
+                    disabled={busy}
+                    className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
+                  >
+                    {busy ? "Working…" : "Open for submissions"}
+                  </button>
+                </>
+              )}
+            </div>
+          )}
           {canUpdate ? (
             <form onSubmit={onUpdate} className="mt-4 flex max-w-2xl flex-col gap-4">
               <label className="flex flex-col gap-1 text-sm">
@@ -404,7 +504,7 @@ export default function BountyDetailPage({
         </a>
       </p>
 
-      <PhaseNotice text="Phase 2: detail reads live realm state; owner update and close write through Adena. Submissions and review land in Phase 4." />
+      <PhaseNotice text="Phase 3: funding and escrow are live — the owner funds the full budget (held in escrow by the realm), opens the bounty, and the reward releases once to an approved submission. Submissions and review land in Phase 4." />
     </div>
   );
 }

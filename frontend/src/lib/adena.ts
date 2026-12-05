@@ -5,9 +5,9 @@
 // `gnokey maketx call` invocations verified against local gnodev:
 //   { type: "/vm.m_call", value: { caller, send: "", max_deposit: "",
 //     pkg_path, func, args } }
-// Gas verified on gnodev: create/update/close used 2.9–3.3M gas, so
-// gasWanted 5,000,000 with a 5,000 ugnot fee (chain minimum is 1 ugnot
-// per 1000 gas) is proven sufficient for these calls.
+// Gas verified on gnodev: see GAS_WANTED / GAS_FEE_UGNOT in ./config.ts
+// (measured per call in the Phase 2 + Phase 3 probes; the release is the
+// most expensive at 5,183,156 gas, which exceeded the old 5M cap).
 import {
   AdenaSDK,
   BroadcastType,
@@ -120,16 +120,22 @@ export async function ensureNetwork(): Promise<void> {
 // Realm calls (pure message construction is unit-tested; signing needs Adena)
 // ---------------------------------------------------------------------------
 
-/** Build a MsgCall message for a realm function. Args are all strings. */
+/**
+ * Build a MsgCall message for a realm function. Args are all strings.
+ * `send` is the coins attached to the call ("<amount>ugnot" or "" for
+ * none) — the realm's FundBounty verifies the attached amount against
+ * the bounty budget, so a funding call must carry the exact budget here.
+ */
 export function buildMsgCall(
   caller: string,
   func: string,
   args: string[],
   pkgPath: string = REALM_PATH,
+  send = "",
 ): TransactionMessage {
   return makeMsgCallMessage({
     caller,
-    send: "",
+    send,
     max_deposit: "",
     pkg_path: pkgPath,
     func,
@@ -186,6 +192,54 @@ export function buildCloseBountyCall(
   id: number,
 ): TransactionMessage {
   return buildMsgCall(caller, "CloseBounty", [String(id)]);
+}
+
+/**
+ * Fund a Draft bounty: the full budget travels with the call as coins
+ * ("<budget>ugnot"). The realm verifies the attached amount is exactly
+ * the budget before any state changes — underpayment, overpayment and
+ * wrong denominations are all rejected on-chain.
+ */
+export function buildFundBountyCall(
+  caller: string,
+  id: number,
+  budgetUgnot: number,
+): TransactionMessage {
+  return buildMsgCall(
+    caller,
+    "FundBounty",
+    [String(id)],
+    REALM_PATH,
+    `${budgetUgnot}ugnot`,
+  );
+}
+
+/** Open a Funded bounty for submissions. */
+export function buildOpenBountyCall(
+  caller: string,
+  id: number,
+): TransactionMessage {
+  return buildMsgCall(caller, "OpenBounty", [String(id)]);
+}
+
+/**
+ * Release the escrowed reward for an approved submission. Anyone may
+ * call it — the payout can only go to the approved developer, and the
+ * settlement record makes a second release fail on-chain.
+ */
+export function buildReleaseRewardCall(
+  caller: string,
+  submissionId: number,
+): TransactionMessage {
+  return buildMsgCall(caller, "ReleaseReward", [String(submissionId)]);
+}
+
+/** Return a funded bounty's escrow to its owner and close the bounty. */
+export function buildRefundBountyCall(
+  caller: string,
+  id: number,
+): TransactionMessage {
+  return buildMsgCall(caller, "RefundBounty", [String(id)]);
 }
 
 export interface RealmCallResult {

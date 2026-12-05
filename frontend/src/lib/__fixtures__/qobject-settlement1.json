@@ -1,0 +1,61 @@
+{
+  "objectid": "04819cac0c2f8832583531444fe27e5be03e0c8c:127",
+  "value": {
+    "@type": "/gno.StructValue",
+    "ObjectInfo": {
+      "ID": "04819cac0c2f8832583531444fe27e5be03e0c8c:127",
+      "Hash": "04d0e3849a80e7381811acde59fe7f0c79aa4543",
+      "OwnerID": "04819cac0c2f8832583531444fe27e5be03e0c8c:126",
+      "ModTime": "0",
+      "RefCount": "1",
+      "LastObjectSize": "483"
+    },
+    "Fields": [
+      {
+        "T": {
+          "@type": "/gno.PrimitiveType",
+          "value": "32"
+        },
+        "N": "AQAAAAAAAAA="
+      },
+      {
+        "T": {
+          "@type": "/gno.PrimitiveType",
+          "value": "32"
+        },
+        "N": "AQAAAAAAAAA="
+      },
+      {
+        "T": {
+          "@type": "/gno.PrimitiveType",
+          "value": "32"
+        },
+        "N": "AwAAAAAAAAA="
+      },
+      {
+        "T": {
+          "@type": "/gno.RefType",
+          "ID": ".uverse.address"
+        },
+        "V": {
+          "@type": "/gno.StringValue",
+          "value": "g1pl9e73xddartey27gcm5asqyhfhswu89l44qun"
+        }
+      },
+      {
+        "T": {
+          "@type": "/gno.PrimitiveType",
+          "value": "1024"
+        },
+        "N": "QEIPAAAAAAA="
+      },
+      {
+        "T": {
+          "@type": "/gno.PrimitiveType",
+          "value": "1024"
+        },
+        "N": "FQAAAAAAAAA="
+      }
+    ]
+  }
+}

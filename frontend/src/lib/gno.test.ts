@@ -18,6 +18,8 @@ import {
   gnoStringValue,
   gnotToUgnot,
   parseBounty,
+  parseSettlement,
+  parseSubmission,
   type GnoTypedValue,
 } from "./gno";
 
@@ -82,6 +84,49 @@ test("parseBounty decodes the real qobject fixture (bounty #1, closed)", () => {
 
 test("parseBounty rejects a wrong field count", () => {
   assert.throws(() => parseBounty([]), /expected 12/);
+});
+
+// --- Phase 3: Settlement / Submission parsers -----------------------------
+// Fixtures are REAL payloads captured from local gnodev v1.8.1 after the
+// Phase 3 live probe released bounty #3's escrow to submission #1 — so
+// the parsers are asserted against the chain's actual wire format, like
+// parseBounty above.
+
+test("parseSettlement decodes the real qobject fixture (settlement #1, paid)", () => {
+  const payload = loadFixture("qobject-settlement1.json") as {
+    value: { Fields: GnoTypedValue[] };
+  };
+  const s = parseSettlement(payload.value.Fields);
+  assert.equal(s.id, 1);
+  assert.equal(s.submissionId, 1);
+  assert.equal(s.bountyId, 3);
+  assert.equal(s.recipient, "g1pl9e73xddartey27gcm5asqyhfhswu89l44qun");
+  assert.equal(s.amountUgnot, 1_000_000);
+  assert.equal(s.paidHeight, 21);
+});
+
+test("parseSettlement rejects a wrong field count", () => {
+  assert.throws(() => parseSettlement([]), /expected 6/);
+});
+
+test("parseSubmission decodes the real qobject fixture (submission #1, approved)", () => {
+  const payload = loadFixture("qobject-submission1.json") as {
+    value: { Fields: GnoTypedValue[] };
+  };
+  const s = parseSubmission(payload.value.Fields);
+  assert.equal(s.id, 1);
+  assert.equal(s.bountyId, 3);
+  assert.equal(s.developer, "g1pl9e73xddartey27gcm5asqyhfhswu89l44qun");
+  assert.equal(s.evidenceHash, "bafyprobehash3");
+  assert.equal(s.evidenceRef, "https://example.invalid/evidence-3");
+  assert.equal(s.status, "approved");
+  assert.equal(s.reason, "");
+  assert.equal(s.createdHeight, 11);
+  assert.equal(s.decidedHeight, 13);
+});
+
+test("parseSubmission rejects a wrong field count", () => {
+  assert.throws(() => parseSubmission([]), /expected 9/);
 });
 
 test("deadline height <-> date round-trips at the measured block time", () => {

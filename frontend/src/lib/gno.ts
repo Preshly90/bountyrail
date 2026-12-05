@@ -336,6 +336,196 @@ export async function listBounties(
 }
 
 // ---------------------------------------------------------------------------
+// Settlements + submissions (Phase 3 escrow accounting)
+// ---------------------------------------------------------------------------
+
+export interface Settlement {
+  id: number;
+  submissionId: number;
+  bountyId: number;
+  recipient: string;
+  /** Amount released, in ugnot. */
+  amountUgnot: number;
+  /** Block height at release. */
+  paidHeight: number;
+}
+
+/** Parse a Settlement from qobject_json Fields (positional, struct order):
+ * ID, SubmissionID, BountyID, Recipient, Amount, PaidAt. */
+export function parseSettlement(fields: GnoTypedValue[]): Settlement {
+  if (fields.length !== 6) {
+    throw new GnoQueryError(
+      `unexpected Settlement shape: ${fields.length} fields, expected 6`,
+    );
+  }
+  const [id, submissionId, bountyId, recipient, amount, paidAt] = fields;
+  return {
+    id: gnoIntValue(id),
+    submissionId: gnoIntValue(submissionId),
+    bountyId: gnoIntValue(bountyId),
+    recipient: gnoStringValue(recipient),
+    amountUgnot: gnoIntValue(amount),
+    paidHeight: gnoIntValue(paidAt),
+  };
+}
+
+export async function getSettlementCount(
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<number> {
+  const results = await qevalJSON("GetSettlementCount()", rpcUrl, realmPath);
+  if (results.length !== 1) {
+    throw new GnoQueryError(
+      `GetSettlementCount returned ${results.length} results, expected 1`,
+    );
+  }
+  return gnoIntValue(results[0]);
+}
+
+export async function getSettlement(
+  submissionId: number,
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Settlement> {
+  const results = await qevalJSON(
+    `GetSettlement(${submissionId})`,
+    rpcUrl,
+    realmPath,
+  );
+  if (results.length !== 1) {
+    throw new GnoQueryError(
+      `GetSettlement(${submissionId}) returned ${results.length} results, expected 1`,
+    );
+  }
+  const objectId = gnoObjectId(results[0]);
+  const fields = await qobjectJSON(objectId, rpcUrl);
+  return parseSettlement(fields);
+}
+
+/**
+ * All recorded settlements, newest first. The realm keys settlements by
+ * submission ID and panics for submissions with none, so this enumerates
+ * submissions and keeps the ones that resolve — a missing settlement for
+ * a submission is the normal unreleased case, not an error.
+ */
+export async function listSettlements(
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Settlement[]> {
+  const count = await getSettlementCount(rpcUrl, realmPath);
+  if (count === 0) return [];
+  const subCount = await getSubmissionCount(rpcUrl, realmPath);
+  const out: Settlement[] = [];
+  for (let sid = 1; sid <= subCount; sid++) {
+    const s = await getSettlement(sid, rpcUrl, realmPath).catch(() => null);
+    if (s) out.push(s);
+  }
+  return out.sort((a, b) => b.id - a.id);
+}
+
+export type SubmissionStatus =
+  | "pending"
+  | "approved"
+  | "rejected"
+  | "disputed";
+
+export interface Submission {
+  id: number;
+  bountyId: number;
+  developer: string;
+  evidenceHash: string;
+  evidenceRef: string;
+  status: SubmissionStatus;
+  reason: string;
+  createdHeight: number;
+  decidedHeight: number;
+}
+
+/** Parse a Submission from qobject_json Fields (positional, struct order):
+ * ID, BountyID, Developer, EvidenceHash, EvidenceRef, Status, Reason,
+ * CreatedAt, DecidedAt. */
+export function parseSubmission(fields: GnoTypedValue[]): Submission {
+  if (fields.length !== 9) {
+    throw new GnoQueryError(
+      `unexpected Submission shape: ${fields.length} fields, expected 9`,
+    );
+  }
+  const [
+    id,
+    bountyId,
+    developer,
+    evidenceHash,
+    evidenceRef,
+    status,
+    reason,
+    createdAt,
+    decidedAt,
+  ] = fields;
+  return {
+    id: gnoIntValue(id),
+    bountyId: gnoIntValue(bountyId),
+    developer: gnoStringValue(developer),
+    evidenceHash: gnoStringValue(evidenceHash),
+    evidenceRef: gnoStringValue(evidenceRef),
+    status: gnoStringValue(status) as SubmissionStatus,
+    reason: gnoStringValue(reason),
+    createdHeight: gnoIntValue(createdAt),
+    decidedHeight: gnoIntValue(decidedAt),
+  };
+}
+
+export async function getSubmissionCount(
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<number> {
+  const results = await qevalJSON("GetSubmissionCount()", rpcUrl, realmPath);
+  if (results.length !== 1) {
+    throw new GnoQueryError(
+      `GetSubmissionCount returned ${results.length} results, expected 1`,
+    );
+  }
+  return gnoIntValue(results[0]);
+}
+
+export async function getSubmission(
+  id: number,
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Submission> {
+  const results = await qevalJSON(`GetSubmission(${id})`, rpcUrl, realmPath);
+  if (results.length !== 1) {
+    throw new GnoQueryError(
+      `GetSubmission(${id}) returned ${results.length} results, expected 1`,
+    );
+  }
+  const objectId = gnoObjectId(results[0]);
+  const fields = await qobjectJSON(objectId, rpcUrl);
+  return parseSubmission(fields);
+}
+
+export async function listSubmissions(
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Submission[]> {
+  const count = await getSubmissionCount(rpcUrl, realmPath);
+  if (count === 0) return [];
+  const ids = Array.from({ length: count }, (_, i) => i + 1);
+  const out: Submission[] = [];
+  for (let i = 0; i < ids.length; i += 5) {
+    const batch = await Promise.all(
+      ids.slice(i, i + 5).map((id) =>
+        getSubmission(id, rpcUrl, realmPath).catch((err) => {
+          console.warn(`skipping submission ${id}:`, err);
+          return null;
+        }),
+      ),
+    );
+    for (const s of batch) if (s) out.push(s);
+  }
+  return out.sort((a, b) => b.id - a.id);
+}
+
+// ---------------------------------------------------------------------------
 // Chain info + block-height deadlines
 // ---------------------------------------------------------------------------
 

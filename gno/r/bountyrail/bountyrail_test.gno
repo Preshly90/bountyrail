@@ -1,12 +1,17 @@
-// Phase 1 realm tests. They exercise the internal helpers with explicit
-// caller addresses (crossing wrappers pass cur.Previous().Address() instead).
-// Tests mutate realm state directly to stand in for Phase 3 funding/opening
-// (setting StatusOpen) until those operations exist. Deadlines are block
-// heights; the test machine's height is near zero, so 2000000 is safely in
-// the future.
+// Phase 1 + Phase 3 realm tests. They exercise the internal helpers with
+// explicit caller addresses (crossing wrappers pass
+// cur.Previous().Address() instead), plus the crossing entry points with
+// a live cur for the payment guard (testing.SetRealm controls what
+// cur.Previous() yields). Deadlines are block heights; the test machine's
+// height is near zero, so 2000000 is safely in the future.
 package bountyrail
 
-import "testing"
+import (
+	"testing"
+
+	"chain"
+	"chain/banker"
+)
 
 var (
 	owner    = address("g1ownerxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx")
@@ -17,9 +22,16 @@ var (
 
 const futureHeight = 2000000
 
+// exactFunding is the send envelope for a 1,000,000 ugnot budget — the
+// budget mustCreate uses.
+func exactFunding() chain.Coins {
+	return chain.NewCoins(chain.NewCoin("ugnot", 1000000))
+}
+
 func resetState() {
 	bounties = nil
 	submissions = nil
+	settlements = nil
 	profiles = nil
 }
 
@@ -31,12 +43,30 @@ func mustCreate(t *testing.T, caller address) int {
 	return id
 }
 
-func openBounty(t *testing.T, id int) {
-	b, err := findBounty(id)
-	if err != nil {
-		t.Fatalf("findBounty failed: %v", err)
+// fundAndOpen takes a bounty through the real Phase 3 path: exact funding
+// then opening. It replaces the Phase 1 stand-in that mutated status
+// directly.
+func fundAndOpen(t *testing.T, id int) {
+	if err := fundBounty(owner, id, exactFunding()); err != nil {
+		t.Fatalf("fundBounty failed: %v", err)
 	}
-	b.Status = StatusOpen // stands in for Phase 3 funding + opening
+	if err := openBounty(owner, id); err != nil {
+		t.Fatalf("openBounty failed: %v", err)
+	}
+}
+
+// mustSubmitApproved drives a bounty to an approved submission and
+// returns the submission ID. The bounty ends in StatusApproved.
+func mustSubmitApproved(t *testing.T, id int) int {
+	fundAndOpen(t, id)
+	sid, err := submitContribution(dev, id, "bafyexample", "https://example.com/pr/1")
+	if err != nil {
+		t.Fatalf("submitContribution failed: %v", err)
+	}
+	if err := approveContribution(reviewer, sid); err != nil {
+		t.Fatalf("approveContribution failed: %v", err)
+	}
+	return sid
 }
 
 func TestCreateAndGet(t *testing.T) {
@@ -97,7 +127,7 @@ func TestOwnerUpdateBeforeWorkBegins(t *testing.T) {
 		t.Fatalf("title not updated: %s", b.Title)
 	}
 	// Once a submission exists, updates are refused.
-	openBounty(t, id)
+	fundAndOpen(t, id)
 	if _, err := submitContribution(dev, id, "bafyexample", "https://example.com/pr/1"); err != nil {
 		t.Fatalf("submit failed: %v", err)
 	}
@@ -117,7 +147,7 @@ func TestSubmitRequiresOpenBounty(t *testing.T) {
 func TestSubmitRequiresEvidence(t *testing.T) {
 	resetState()
 	id := mustCreate(t, owner)
-	openBounty(t, id)
+	fundAndOpen(t, id)
 	if _, err := submitContribution(dev, id, "", ""); err != errNoEvidence {
 		t.Fatalf("empty evidence: expected errNoEvidence, got %v", err)
 	}
@@ -126,7 +156,7 @@ func TestSubmitRequiresEvidence(t *testing.T) {
 func TestApproveRejectAuthorization(t *testing.T) {
 	resetState()
 	id := mustCreate(t, owner)
-	openBounty(t, id)
+	fundAndOpen(t, id)
 	sid, err := submitContribution(dev, id, "bafyexample", "https://example.com/pr/1")
 	if err != nil {
 		t.Fatalf("submit failed: %v", err)
@@ -156,7 +186,7 @@ func TestApproveRejectAuthorization(t *testing.T) {
 func TestRejectDoesNotPayOrClose(t *testing.T) {
 	resetState()
 	id := mustCreate(t, owner)
-	openBounty(t, id)
+	fundAndOpen(t, id)
 	sid, err := submitContribution(dev, id, "bafyexample", "https://example.com/pr/1")
 	if err != nil {
 		t.Fatalf("submit failed: %v", err)
@@ -177,7 +207,7 @@ func TestRejectDoesNotPayOrClose(t *testing.T) {
 func TestCloseBlockedByPendingSubmission(t *testing.T) {
 	resetState()
 	id := mustCreate(t, owner)
-	openBounty(t, id)
+	fundAndOpen(t, id)
 	if _, err := submitContribution(dev, id, "hash", "ref"); err != nil {
 		t.Fatalf("submit failed: %v", err)
 	}
@@ -194,7 +224,7 @@ func TestDeveloperProfile(t *testing.T) {
 		t.Fatalf("expected zero profile, got %+v", p)
 	}
 	id := mustCreate(t, owner)
-	openBounty(t, id)
+	fundAndOpen(t, id)
 	if _, err := submitContribution(dev, id, "hash", "ref"); err != nil {
 		t.Fatalf("submit failed: %v", err)
 	}
@@ -204,5 +234,325 @@ func TestDeveloperProfile(t *testing.T) {
 	}
 	if p.Completed != 0 {
 		t.Fatalf("submission alone must not count as completed work")
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Phase 3 — funding and escrow
+// ---------------------------------------------------------------------------
+
+func TestFundBountyExact(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	if err := fundBounty(owner, id, exactFunding()); err != nil {
+		t.Fatalf("exact funding failed: %v", err)
+	}
+	b := GetBounty(id)
+	if b.Status != StatusFunded {
+		t.Fatalf("expected Funded, got %s", b.Status)
+	}
+	if b.FundedAmount != 1000000 {
+		t.Fatalf("expected funded 1000000, got %d", b.FundedAmount)
+	}
+	// Funding again is refused: the bounty is no longer Draft.
+	if err := fundBounty(owner, id, exactFunding()); err != errBadStatus {
+		t.Fatalf("double fund: expected errBadStatus, got %v", err)
+	}
+}
+
+func TestFundBountyRejectsBadPayment(t *testing.T) {
+	resetState()
+	under := chain.NewCoins(chain.NewCoin("ugnot", 999999))
+	over := chain.NewCoins(chain.NewCoin("ugnot", 1000001))
+	wrongDenom := chain.NewCoins(chain.NewCoin("atom", 1000000))
+	multi := chain.NewCoins(chain.NewCoin("ugnot", 1000000), chain.NewCoin("atom", 1))
+
+	cases := []struct {
+		name string
+		sent chain.Coins
+	}{
+		{"underpayment", under},
+		{"overpayment", over},
+		{"wrong denomination", wrongDenom},
+		{"no payment", chain.Coins{}},
+		{"extra denomination", multi},
+	}
+	for _, c := range cases {
+		resetState()
+		id := mustCreate(t, owner)
+		if err := fundBounty(owner, id, c.sent); err != errBadFunding {
+			t.Fatalf("%s: expected errBadFunding, got %v", c.name, err)
+		}
+		// Rejected funding changes nothing.
+		if b := GetBounty(id); b.Status != StatusDraft || b.FundedAmount != 0 {
+			t.Fatalf("%s: rejected funding changed state: %+v", c.name, b)
+		}
+	}
+}
+
+func TestFundBountyRejectsNonOwner(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	if err := fundBounty(other, id, exactFunding()); err != errNotOwner {
+		t.Fatalf("non-owner fund: expected errNotOwner, got %v", err)
+	}
+	if err := fundBounty(owner, 999, exactFunding()); err != errBountyNotFound {
+		t.Fatalf("fund missing bounty: expected errBountyNotFound, got %v", err)
+	}
+}
+
+func TestOpenBounty(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	// Draft cannot open: funding comes first.
+	if err := openBounty(owner, id); err != errBadStatus {
+		t.Fatalf("open Draft: expected errBadStatus, got %v", err)
+	}
+	if err := fundBounty(owner, id, exactFunding()); err != nil {
+		t.Fatalf("fund failed: %v", err)
+	}
+	if err := openBounty(other, id); err != errNotOwner {
+		t.Fatalf("open by non-owner: expected errNotOwner, got %v", err)
+	}
+	if err := openBounty(owner, id); err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	if b := GetBounty(id); b.Status != StatusOpen {
+		t.Fatalf("expected Open, got %s", b.Status)
+	}
+	// Opening twice is refused.
+	if err := openBounty(owner, id); err != errBadStatus {
+		t.Fatalf("double open: expected errBadStatus, got %v", err)
+	}
+}
+
+// TestFundBountyCrossingHappyPath exercises the crossing entry point with
+// a live cur: the EOA guard passes for a direct user caller and the
+// OriginSend envelope funds the bounty. The call must cross into a fresh
+// frame via cross(cur) after SetRealm — inside it, cur.Previous() is the
+// SetRealm'd outer realm.
+func TestFundBountyCrossingHappyPath(cur realm, t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	testing.SetRealm(testing.NewUserRealm(owner))
+	testing.SetOriginSend(exactFunding())
+	func(cur realm) {
+		FundBounty(cur, id)
+	}(cross(cur))
+	b := GetBounty(id)
+	if b.Status != StatusFunded || b.FundedAmount != 1000000 {
+		t.Fatalf("crossing fund failed: %+v", b)
+	}
+}
+
+// TestFundBountyRequiresDirectEOA is the bypass regression test from the
+// Gno docs (effective-gno.md "Verifying inbound Coin payments"): a code
+// realm sitting between the user and the funding call must not pass the
+// payment check, even with the right amount in the origin-send envelope.
+// The guard panics with errNotEOA, and a panic raised inside cross()
+// can only be caught with revive() — a plain recover() in the test frame
+// cannot catch a panic that unwinds across a realm boundary (the machine
+// aborts the transaction instead; see doOpReturnCallDefers).
+func TestFundBountyRequiresDirectEOA(cur realm, t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	testing.SetRealm(testing.NewCodeRealm("gno.land/r/attacker/x"))
+	testing.SetOriginSend(exactFunding())
+	r := revive(func() {
+		func(cur realm) {
+			FundBounty(cur, id)
+		}(cross(cur))
+	})
+	if r == nil {
+		t.Fatalf("funding via an intermediate code realm must fail")
+	}
+	if r != errNotEOA {
+		t.Fatalf("expected errNotEOA, got %v", r)
+	}
+	if GetBounty(id).Status != StatusDraft {
+		t.Fatalf("rejected funding changed the bounty state")
+	}
+}
+
+func TestReleaseRewardValidation(cur realm, t *testing.T) {
+	resetState()
+	// Missing submission.
+	if err := releaseReward(cur, 999); err != errSubmissionNotFound {
+		t.Fatalf("release missing submission: expected errSubmissionNotFound, got %v", err)
+	}
+	// Pending submission is not approved yet.
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid, err := submitContribution(dev, id, "bafyexample", "https://example.com/pr/1")
+	if err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	if err := releaseReward(cur, sid); err != errNotApproved {
+		t.Fatalf("release pending submission: expected errNotApproved, got %v", err)
+	}
+	// An approved submission with a settlement already recorded cannot
+	// be paid again (state seeded directly: the payout itself is proven
+	// in TestReleaseRewardPaysOnce and the live probe).
+	id2 := mustCreate(t, owner)
+	sid2 := mustSubmitApproved(t, id2)
+	settlements = append(settlements, &Settlement{
+		ID: 1, SubmissionID: sid2, BountyID: id2, Recipient: dev, Amount: 1000000, PaidAt: now(),
+	})
+	if err := releaseReward(cur, sid2); err != errAlreadyPaid {
+		t.Fatalf("second release: expected errAlreadyPaid, got %v", err)
+	}
+}
+
+// TestReleaseRewardPaysOnce proves the money movement in the unit-test
+// banker: the realm's escrow balance drops by exactly the budget, the
+// developer's rises by exactly the budget, the bounty becomes Paid, and
+// a settlement record exists. A second release is refused.
+func TestReleaseRewardPaysOnce(cur realm, t *testing.T) {
+	resetState()
+	testing.SetRealm(testing.NewUserRealm(owner))
+	sid := mustSubmitApproved(t, mustCreate(t, owner))
+	// Establish the escrow balance a real funding tx would have left in
+	// the realm account.
+	testing.IssueCoins(cur.Address(), exactFunding())
+	rb := banker.NewReadonlyBanker()
+	realmBefore := rb.GetCoin(cur.Address(), "ugnot")
+	devBefore := rb.GetCoin(dev, "ugnot")
+	if err := releaseReward(cur, sid); err != nil {
+		t.Fatalf("release failed: %v", err)
+	}
+	if rb.GetCoin(cur.Address(), "ugnot") != realmBefore-1000000 {
+		t.Fatalf("realm balance did not drop by the budget")
+	}
+	if rb.GetCoin(dev, "ugnot") != devBefore+1000000 {
+		t.Fatalf("developer was not paid exactly the budget")
+	}
+	b := GetBounty(1)
+	if b.Status != StatusPaid || b.FundedAmount != 0 {
+		t.Fatalf("expected Paid with zero escrow, got %+v", b)
+	}
+	st := GetSettlement(sid)
+	if st.Recipient != dev || st.Amount != 1000000 || st.BountyID != 1 {
+		t.Fatalf("settlement record wrong: %+v", st)
+	}
+	if GetSettlementCount() != 1 {
+		t.Fatalf("expected 1 settlement, got %d", GetSettlementCount())
+	}
+	// Second release: refused, and balances do not move again.
+	if err := releaseReward(cur, sid); err != errAlreadyPaid {
+		t.Fatalf("second release: expected errAlreadyPaid, got %v", err)
+	}
+	if rb.GetCoin(dev, "ugnot") != devBefore+1000000 {
+		t.Fatalf("second release moved funds")
+	}
+}
+
+func TestRefundBounty(cur realm, t *testing.T) {
+	resetState()
+	testing.SetRealm(testing.NewUserRealm(owner))
+	id := mustCreate(t, owner)
+	if err := fundBounty(owner, id, exactFunding()); err != nil {
+		t.Fatalf("fund failed: %v", err)
+	}
+	testing.IssueCoins(chain.PackageAddress("gno.land/r/bountyrail/bountyrail"), exactFunding())
+	rb := banker.NewReadonlyBanker()
+	ownerBefore := rb.GetCoin(owner, "ugnot")
+	// refundBounty reads the caller from cur.Previous(), so it must run
+	// inside a fresh crossed frame (see TestFundBountyCrossingHappyPath).
+	// The escrow lives at the realm's own package address, so that is
+	// the address the test banker must fund — not the test frame's cur.
+	var rerr error
+	func(cur realm) {
+		rerr = refundBounty(cur, id)
+	}(cross(cur))
+	if rerr != nil {
+		t.Fatalf("refund failed: %v", rerr)
+	}
+	if rb.GetCoin(owner, "ugnot") != ownerBefore+1000000 {
+		t.Fatalf("owner was not refunded exactly the budget")
+	}
+	if rb.GetCoin(chain.PackageAddress("gno.land/r/bountyrail/bountyrail"), "ugnot") != 0 {
+		t.Fatalf("realm still holds escrow after refund")
+	}
+	b := GetBounty(id)
+	if b.Status != StatusClosed || b.FundedAmount != 0 {
+		t.Fatalf("expected Closed with zero escrow, got %+v", b)
+	}
+	// Refunding again is refused: the bounty is Closed now.
+	testing.SetRealm(testing.NewUserRealm(owner))
+	func(cur realm) {
+		rerr = refundBounty(cur, id)
+	}(cross(cur))
+	if rerr != errBadStatus {
+		t.Fatalf("double refund: expected errBadStatus, got %v", rerr)
+	}
+}
+
+func TestRefundBountyRefusals(cur realm, t *testing.T) {
+	resetState()
+	testing.SetRealm(testing.NewUserRealm(owner))
+	// Unfunded (Draft) bounty: nothing to refund.
+	id := mustCreate(t, owner)
+	var rerr error
+	func(cur realm) {
+		rerr = refundBounty(cur, id)
+	}(cross(cur))
+	if rerr != errBadStatus {
+		t.Fatalf("refund Draft: expected errBadStatus, got %v", rerr)
+	}
+	// Non-owner cannot refund a funded bounty.
+	if err := fundBounty(owner, id, exactFunding()); err != nil {
+		t.Fatalf("fund failed: %v", err)
+	}
+	testing.SetRealm(testing.NewUserRealm(other))
+	func(cur realm) {
+		rerr = refundBounty(cur, id)
+	}(cross(cur))
+	if rerr != errNotOwner {
+		t.Fatalf("refund by non-owner: expected errNotOwner, got %v", rerr)
+	}
+	// Pending submission blocks a refund: work is in flight.
+	// (The bounty is already Funded from the step above, so just open it.)
+	testing.SetRealm(testing.NewUserRealm(owner))
+	if err := openBounty(owner, id); err != nil {
+		t.Fatalf("open failed: %v", err)
+	}
+	if _, err := submitContribution(dev, id, "hash", "ref"); err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	func(cur realm) {
+		rerr = refundBounty(cur, id)
+	}(cross(cur))
+	if rerr != errPendingSubmission {
+		t.Fatalf("refund with pending submission: expected errPendingSubmission, got %v", rerr)
+	}
+	// Approved submission blocks a refund: the developer must be paid.
+	id2 := mustCreate(t, owner)
+	_ = mustSubmitApproved(t, id2)
+	testing.IssueCoins(chain.PackageAddress("gno.land/r/bountyrail/bountyrail"), exactFunding())
+	func(cur realm) {
+		rerr = refundBounty(cur, id2)
+	}(cross(cur))
+	if rerr != errBadStatus {
+		t.Fatalf("refund with approved submission: expected errBadStatus, got %v", rerr)
+	}
+}
+
+func TestCloseRefusesFundedBounty(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	if err := fundBounty(owner, id, exactFunding()); err != nil {
+		t.Fatalf("fund failed: %v", err)
+	}
+	// Closing would strand the escrow: refused until the owner refunds.
+	if err := closeBounty(owner, id); err != errEscrowHeld {
+		t.Fatalf("close funded bounty: expected errEscrowHeld, got %v", err)
+	}
+	// A Draft bounty (no escrow) still closes normally.
+	id2 := mustCreate(t, owner)
+	if err := closeBounty(owner, id2); err != nil {
+		t.Fatalf("close Draft failed: %v", err)
+	}
+	if b := GetBounty(id2); b.Status != StatusClosed {
+		t.Fatalf("expected Closed, got %s", b.Status)
 	}
 }

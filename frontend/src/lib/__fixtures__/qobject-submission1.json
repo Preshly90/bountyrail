@@ -1,0 +1,90 @@
+{
+  "objectid": "04819cac0c2f8832583531444fe27e5be03e0c8c:118",
+  "value": {
+    "@type": "/gno.StructValue",
+    "ObjectInfo": {
+      "ID": "04819cac0c2f8832583531444fe27e5be03e0c8c:118",
+      "Hash": "3fd0caf2ad243eeda079467f9172b144e75e9fb7",
+      "OwnerID": "04819cac0c2f8832583531444fe27e5be03e0c8c:117",
+      "ModTime": "121",
+      "RefCount": "1",
+      "LastObjectSize": "773"
+    },
+    "Fields": [
+      {
+        "T": {
+          "@type": "/gno.PrimitiveType",
+          "value": "32"
+        },
+        "N": "AQAAAAAAAAA="
+      },
+      {
+        "T": {
+          "@type": "/gno.PrimitiveType",
+          "value": "32"
+        },
+        "N": "AwAAAAAAAAA="
+      },
+      {
+        "T": {
+          "@type": "/gno.RefType",
+          "ID": ".uverse.address"
+        },
+        "V": {
+          "@type": "/gno.StringValue",
+          "value": "g1pl9e73xddartey27gcm5asqyhfhswu89l44qun"
+        }
+      },
+      {
+        "T": {
+          "@type": "/gno.PrimitiveType",
+          "value": "16"
+        },
+        "V": {
+          "@type": "/gno.StringValue",
+          "value": "bafyprobehash3"
+        }
+      },
+      {
+        "T": {
+          "@type": "/gno.PrimitiveType",
+          "value": "16"
+        },
+        "V": {
+          "@type": "/gno.StringValue",
+          "value": "https://example.invalid/evidence-3"
+        }
+      },
+      {
+        "T": {
+          "@type": "/gno.RefType",
+          "ID": "gno.land/r/bountyrail/bountyrail.SubmissionStatus"
+        },
+        "V": {
+          "@type": "/gno.StringValue",
+          "value": "approved"
+        }
+      },
+      {
+        "T": {
+          "@type": "/gno.PrimitiveType",
+          "value": "16"
+        }
+      },
+      {
+        "T": {
+          "@type": "/gno.PrimitiveType",
+          "value": "1024"
+        },
+        "N": "CwAAAAAAAAA="
+      },
+      {
+        "T": {
+          "@type": "/gno.PrimitiveType",
+          "value": "1024"
+        },
+        "N": "DQAAAAAAAAA="
+      }
+    ]
+  }
+}
