@@ -25,9 +25,11 @@ import {
   getBounty,
   getChainInfo,
   getSettlement,
+  listDisputesForBounty,
   listSubmissionsForBounty,
   pollUntil,
   type Bounty,
+  type Dispute,
   type Settlement,
   type Submission,
 } from "../../../src/lib/gno";
@@ -55,6 +57,7 @@ export default function BountyDetailPage({
 
   // Submission form + submissions list.
   const [submissions, setSubmissions] = useState<Submission[]>([]);
+  const [disputes, setDisputes] = useState<Dispute[]>([]);
   const [settlements, setSettlements] = useState<Map<number, Settlement>>(new Map());
   const [evidenceHash, setEvidenceHash] = useState("");
   const [evidenceRef, setEvidenceRef] = useState("");
@@ -94,6 +97,8 @@ export default function BountyDetailPage({
       // Submissions + their settlements (decision history).
       const subs = await listSubmissionsForBounty(bountyId).catch(() => []);
       setSubmissions(subs);
+      const disps = await listDisputesForBounty(bountyId).catch(() => []);
+      setDisputes(disps);
       const settled = new Map<number, Settlement>();
       for (const s of subs) {
         if (s.status === "approved") {
@@ -604,6 +609,63 @@ export default function BountyDetailPage({
         )}
       </div>
 
+      {/* Disputes — read from the realm. */}
+      {disputes.length > 0 && (
+        <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
+          <h2 className="font-semibold">Disputes</h2>
+          <ul className="mt-3 flex flex-col gap-3">
+            {disputes.map((d) => (
+              <li
+                key={d.id}
+                className="rounded-lg border border-zinc-800 bg-zinc-900 p-4 text-sm"
+              >
+                <div className="flex flex-wrap items-baseline justify-between gap-2">
+                  <span className="font-medium text-zinc-200">
+                    Dispute #{d.id} · submission #{d.submissionId} ·{" "}
+                    <span className="font-mono" title={d.disputer}>
+                      {shortAddress(d.disputer)}
+                    </span>
+                  </span>
+                  <span
+                    className={
+                      d.status === "overturned"
+                        ? "font-medium text-emerald-400"
+                        : d.status === "upheld"
+                          ? "font-medium text-amber-300"
+                          : "font-medium text-amber-300"
+                    }
+                  >
+                    {d.status}
+                  </span>
+                </div>
+                <p className="mt-2 text-zinc-400">
+                  “{d.reason}” — opened at block {d.openedHeight}
+                </p>
+                {d.resolution && (
+                  <p className="mt-1 text-zinc-300">
+                    Decision: {d.resolution}
+                    {d.resolvedHeight > 0 && ` (block ${d.resolvedHeight})`}
+                  </p>
+                )}
+                {d.status === "open" && (
+                  <p className="mt-1 text-xs text-amber-300">
+                    Open — settlement is locked until the bounty owner resolves
+                    it on the{" "}
+                    <Link
+                      href={`/review/${bounty.id}`}
+                      className="underline"
+                    >
+                      review page
+                    </Link>
+                    .
+                  </p>
+                )}
+              </li>
+            ))}
+          </ul>
+        </div>
+      )}
+
       {/* Owner actions */}
       {isOwner && (
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
@@ -753,7 +815,7 @@ export default function BountyDetailPage({
         </a>
       </p>
 
-      <PhaseNotice text="Phase 4: submissions and review are live — developers submit work with an evidence hash or link (one live submission per developer per bounty), the authorized reviewer approves or rejects with a recorded reason, and an approved reward releases exactly once from the review page. Disputes land in Phase 6; a disputed bounty cannot pay out." />
+      <PhaseNotice text="Phase 6: disputes are live — a developer whose submission was rejected can challenge the decision from the review page, which locks the bounty until the bounty owner resolves it. Upholding keeps the rejection; overturning approves the submission and makes its reward releasable exactly once. A resolved dispute is final." />
     </div>
   );
 }

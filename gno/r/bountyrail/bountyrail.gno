@@ -7,7 +7,9 @@
 // Phase 5 wires the Contribution Passport to settlement: releaseReward
 // updates the developer's profile (Completed, TotalEarned) only on a
 // verified release, so the Passport derives from settled work alone.
-// Disputes land in Phase 6.
+// Phase 6 adds disputes: a rejected developer may challenge the
+// rejection, the bounty owner resolves it, and settlement stays locked
+// while a dispute is open.
 //
 // Funding verification follows the documented Gno pattern
 // (docs/resources/effective-gno.md "Verifying inbound Coin payments" and
@@ -105,6 +107,42 @@ type Submission struct {
 	DecidedAt    int64 // block height at decision
 }
 
+// DisputeStatus is the state of one challenge to a rejection.
+type DisputeStatus string
+
+const (
+	DisputeOpen       DisputeStatus = "open"
+	DisputeUpheld     DisputeStatus = "upheld"
+	DisputeOverturned DisputeStatus = "overturned"
+)
+
+// Dispute is one developer's challenge to a reviewer's rejection
+// (Phase 6). A dispute exists only for a rejected submission: the
+// developer claims the rejection was wrong, and the bounty owner —
+// who appointed the reviewer and holds the escrow — resolves it.
+// The resolver is the bounty owner for the MVP: the reviewer cannot
+// judge their own decision, and a dedicated resolver role (named at
+// bounty creation, or a DAO) is future work. The resolution is binary:
+// uphold the rejection (work stays rejected, escrow intact) or overturn
+// it (the submission becomes approved and releasable).
+//
+// PrevBountyStatus is the bounty status the dispute interrupted
+// (Submitted, or Approved when another submission had already won).
+// Resolving an upheld dispute restores it, so the bounty resumes
+// exactly where it was.
+type Dispute struct {
+	ID               int
+	SubmissionID     int
+	BountyID         int
+	Disputer         address // the rejected developer
+	Reason           string  // why the developer disputes the rejection
+	Status           DisputeStatus
+	Resolution       string       // the resolver's reason
+	PrevBountyStatus BountyStatus // bounty status before the dispute opened
+	OpenedAt         int64        // block height the dispute opened
+	ResolvedAt       int64        // block height the dispute resolved (0 while open)
+}
+
 // Settlement is the on-chain record of one escrow release. It is the
 // idempotency guard for one-time settlement: a second release for the
 // same submission is refused because this record already exists.
@@ -134,6 +172,7 @@ var bounties []*Bounty
 var submissions []*Submission
 var settlements []*Settlement
 var profiles []*DeveloperProfile
+var disputes []*Dispute
 
 // ---------------------------------------------------------------------------
 // Internal helpers (pure logic; crossing wrappers add the caller)
@@ -164,6 +203,39 @@ func findSettlement(submissionID int) (*Settlement, error) {
 		}
 	}
 	return nil, errSettlementNotFound
+}
+
+func findDispute(id int) (*Dispute, error) {
+	for _, d := range disputes {
+		if d.ID == id {
+			return d, nil
+		}
+	}
+	return nil, errDisputeNotFound
+}
+
+// findOpenDisputeForSubmission returns the open dispute on a submission,
+// or nil when none is open (a resolved dispute is history, not a lock).
+func findOpenDisputeForSubmission(submissionID int) *Dispute {
+	for _, d := range disputes {
+		if d.SubmissionID == submissionID && d.Status == DisputeOpen {
+			return d
+		}
+	}
+	return nil
+}
+
+// findOpenDisputeForBounty returns the open dispute on a bounty, or nil.
+// Only one dispute may be open on a bounty at a time: a second dispute
+// would need to restore a bounty status that is itself Disputed, so the
+// first dispute must resolve before another can open.
+func findOpenDisputeForBounty(bountyID int) *Dispute {
+	for _, d := range disputes {
+		if d.BountyID == bountyID && d.Status == DisputeOpen {
+			return d
+		}
+	}
+	return nil
 }
 
 func findProfile(addr address) *DeveloperProfile {
@@ -396,6 +468,11 @@ func rejectContribution(caller address, submissionID int, reason string) error {
 	if b.Reviewer != caller {
 		return errNotReviewer
 	}
+	// Like approveContribution: no new decisions while a dispute is
+	// open — the resolver settles the contested state first.
+	if b.Status == StatusDisputed {
+		return errDisputed
+	}
 	if len(reason) > 1000 {
 		return errInputTooLong
 	}
@@ -473,25 +550,21 @@ func releaseReward(cur realm, submissionID int) error {
 	if err != nil {
 		return err
 	}
-	if s.Status != SubApproved {
-		return errNotApproved
-	}
-	if _, err := findSettlement(submissionID); err == nil {
-		return errAlreadyPaid
-	}
 	b, err := findBounty(s.BountyID)
 	if err != nil {
 		return err
 	}
 	// Phase 6 seam (dispute lock): a disputed bounty must never pay
-	// out. Phase 6 will set the bounty status to Disputed when a
-	// dispute is opened; this check then blocks the release
-	// automatically — no release path may bypass it. It is checked
-	// before the Approved check so it can actually fire: a disputed
-	// bounty is not Approved, but the refusal must name the dispute,
-	// not a generic bad status.
+	// out, whatever the submission's state. Checked first so the refusal
+	// always names the dispute, not a generic bad status.
 	if b.Status == StatusDisputed {
 		return errDisputed
+	}
+	if s.Status != SubApproved {
+		return errNotApproved
+	}
+	if _, err := findSettlement(submissionID); err == nil {
+		return errAlreadyPaid
 	}
 	if b.Status != StatusApproved {
 		return errBadStatus
@@ -557,6 +630,148 @@ func refundBounty(cur realm, id int) error {
 	bk.SendCoins(cur.Address(), b.Owner, chain.NewCoins(chain.NewCoin("ugnot", b.FundedAmount)))
 	b.FundedAmount = 0
 	b.Status = StatusClosed
+	return nil
+}
+
+// ---------------------------------------------------------------------------
+// Disputes (Phase 6)
+// ---------------------------------------------------------------------------
+
+// openDispute lets the developer of a rejected submission challenge the
+// rejection. The dispute rule, stated plainly:
+//
+//   - Only a REJECTED submission can be disputed, and only by its own
+//     developer. An approved submission is on its way to payment — the
+//     developer has no grievance — and the bounty owner appointed the
+//     reviewer, so the owner does not get to second-guess their own
+//     reviewer's approval. A pending submission has no decision to
+//     challenge yet, and a settled (paid) submission is final.
+//   - The bounty must still be in play (Submitted, or Approved because
+//     another submission won). A Paid or Closed bounty has no escrow
+//     left to argue over, and a bounty that is already Disputed has a
+//     lock in force — one open dispute per bounty.
+//   - Opening the dispute locks settlement: the bounty moves to
+//     Disputed (its previous status is saved on the dispute record),
+//     the submission moves to Disputed, and the developer cannot
+//     resubmit while the dispute is open (hasLiveSubmissionBy treats
+//     a disputed submission as live).
+//   - A resolved dispute is final: the same submission cannot be
+//     challenged a second time, even after an uphold returns it to
+//     Rejected. The developer may still submit corrected work.
+func openDispute(caller address, submissionID int, reason string) (int, error) {
+	s, err := findSubmission(submissionID)
+	if err != nil {
+		return 0, err
+	}
+	if s.Status != SubRejected {
+		return 0, errBadStatus
+	}
+	if s.Developer != caller {
+		return 0, errNotDisputer
+	}
+	b, err := findBounty(s.BountyID)
+	if err != nil {
+		return 0, err
+	}
+	if b.Status != StatusSubmitted && b.Status != StatusApproved {
+		return 0, errBadStatus
+	}
+	if findOpenDisputeForSubmission(submissionID) != nil {
+		return 0, errAlreadyDisputed
+	}
+	if findOpenDisputeForBounty(s.BountyID) != nil {
+		return 0, errAlreadyDisputed
+	}
+	// A resolved dispute is final: the developer may not challenge the
+	// same submission a second time after the resolver has ruled.
+	for _, d := range disputes {
+		if d.SubmissionID == submissionID {
+			return 0, errAlreadyDisputed
+		}
+	}
+	if strings.TrimSpace(reason) == "" {
+		return 0, errEmptyReason
+	}
+	if len(reason) > 1000 {
+		return 0, errInputTooLong
+	}
+	id := len(disputes) + 1
+	d := &Dispute{
+		ID:               id,
+		SubmissionID:     s.ID,
+		BountyID:         b.ID,
+		Disputer:         caller,
+		Reason:           reason,
+		Status:           DisputeOpen,
+		PrevBountyStatus: b.Status,
+		OpenedAt:         now(),
+	}
+	disputes = append(disputes, d)
+	s.Status = SubDisputed
+	b.Status = StatusDisputed
+	return id, nil
+}
+
+// resolveDispute settles an open dispute. Only the bounty owner may
+// resolve — the owner appointed the reviewer and holds the escrow, and
+// the reviewer cannot judge their own decision (see the Dispute type
+// comment for the MVP resolver choice).
+//
+//   - Uphold (overturn = false): the rejection stands. The submission
+//     returns to Rejected (the developer may submit corrected work
+//     again), the bounty returns to its pre-dispute status, and the
+//     escrow is untouched.
+//   - Overturn (overturn = true): the rejection was wrong. The
+//     submission becomes Approved with the resolver's reason as the
+//     operative decision reason (the reviewer's rejection reason stays
+//     on the dispute record), and the bounty becomes Approved so the
+//     reward can be released exactly once. Overturn is refused when
+//     another submission on the bounty is already approved: the MVP is
+//     single-winner, and two approved submissions cannot both be paid.
+func resolveDispute(caller address, disputeID int, overturn bool, reason string) error {
+	d, err := findDispute(disputeID)
+	if err != nil {
+		return err
+	}
+	if d.Status != DisputeOpen {
+		return errBadStatus
+	}
+	b, err := findBounty(d.BountyID)
+	if err != nil {
+		return err
+	}
+	if b.Owner != caller {
+		return errNotResolver
+	}
+	if strings.TrimSpace(reason) == "" {
+		return errEmptyReason
+	}
+	if len(reason) > 1000 {
+		return errInputTooLong
+	}
+	s, err := findSubmission(d.SubmissionID)
+	if err != nil {
+		return err
+	}
+	if overturn {
+		for _, other := range submissions {
+			if other.BountyID == b.ID && other.ID != s.ID && other.Status == SubApproved {
+				return errAlreadyApproved
+			}
+		}
+		s.Status = SubApproved
+		s.Reason = reason
+		s.DecidedAt = now()
+		b.Status = StatusApproved
+		d.Status = DisputeOverturned
+	} else {
+		s.Status = SubRejected
+		s.DecidedAt = now()
+		b.Status = d.PrevBountyStatus
+		d.Status = DisputeUpheld
+	}
+	d.Resolution = reason
+	d.ResolvedAt = now()
 	return nil
 }
 
@@ -656,6 +871,27 @@ func RefundBounty(cur realm, id int) {
 	}
 }
 
+// OpenDispute lets the developer of a rejected submission challenge the
+// rejection. Only that developer may open it, and only while the bounty
+// is still in play. Opening the dispute locks settlement until it is
+// resolved.
+func OpenDispute(cur realm, submissionID int, reason string) int {
+	id, err := openDispute(cur.Previous().Address(), submissionID, reason)
+	if err != nil {
+		panic(err)
+	}
+	return id
+}
+
+// ResolveDispute settles an open dispute. Only the bounty owner may
+// resolve it. overturn = true approves the disputed submission (the
+// rejection was wrong); overturn = false upholds the rejection.
+func ResolveDispute(cur realm, disputeID int, overturn bool, reason string) {
+	if err := resolveDispute(cur.Previous().Address(), disputeID, overturn, reason); err != nil {
+		panic(err)
+	}
+}
+
 // ---------------------------------------------------------------------------
 // Read-only queries
 // ---------------------------------------------------------------------------
@@ -700,6 +936,31 @@ func GetSettlement(submissionID int) Settlement {
 // GetSettlementCount returns the number of escrow releases recorded so far.
 func GetSettlementCount() int {
 	return len(settlements)
+}
+
+// GetDispute returns a copy of the dispute with the given ID.
+func GetDispute(id int) Dispute {
+	d, err := findDispute(id)
+	if err != nil {
+		panic(err)
+	}
+	return *d
+}
+
+// GetDisputeCount returns the number of disputes opened so far.
+func GetDisputeCount() int {
+	return len(disputes)
+}
+
+// GetDisputeBySubmission returns the open dispute on a submission.
+// It panics when no dispute is open for it — callers that only want to
+// know whether one exists should treat the failure as "none".
+func GetDisputeBySubmission(submissionID int) Dispute {
+	d := findOpenDisputeForSubmission(submissionID)
+	if d == nil {
+		panic(errDisputeNotFound)
+	}
+	return *d
 }
 
 // GetDeveloperProfile returns the Contribution Passport record for an

@@ -1,0 +1,101 @@
+{
+ "objectid": "04819cac0c2f8832583531444fe27e5be03e0c8c:175",
+ "value": {
+  "@type": "/gno.StructValue",
+  "ObjectInfo": {
+   "ID": "04819cac0c2f8832583531444fe27e5be03e0c8c:175",
+   "Hash": "1190d10ddee9616dce8041ec90ba83cf6a43efca",
+   "OwnerID": "04819cac0c2f8832583531444fe27e5be03e0c8c:174",
+   "ModTime": "175",
+   "RefCount": "1",
+   "LastObjectSize": "910"
+  },
+  "Fields": [
+   {
+    "T": {
+     "@type": "/gno.PrimitiveType",
+     "value": "32"
+    },
+    "N": "AgAAAAAAAAA="
+   },
+   {
+    "T": {
+     "@type": "/gno.PrimitiveType",
+     "value": "32"
+    },
+    "N": "BAAAAAAAAAA="
+   },
+   {
+    "T": {
+     "@type": "/gno.PrimitiveType",
+     "value": "32"
+    },
+    "N": "AgAAAAAAAAA="
+   },
+   {
+    "T": {
+     "@type": "/gno.RefType",
+     "ID": ".uverse.address"
+    },
+    "V": {
+     "@type": "/gno.StringValue",
+     "value": "g1whhz2y8wl9s25f6cf3wakr2lgrm80ly5498cy3"
+    }
+   },
+   {
+    "T": {
+     "@type": "/gno.PrimitiveType",
+     "value": "16"
+    },
+    "V": {
+     "@type": "/gno.StringValue",
+     "value": "the reviewer missed the README I added"
+    }
+   },
+   {
+    "T": {
+     "@type": "/gno.RefType",
+     "ID": "gno.land/r/bountyrail/bountyrail.DisputeStatus"
+    },
+    "V": {
+     "@type": "/gno.StringValue",
+     "value": "overturned"
+    }
+   },
+   {
+    "T": {
+     "@type": "/gno.PrimitiveType",
+     "value": "16"
+    },
+    "V": {
+     "@type": "/gno.StringValue",
+     "value": "work does meet the criteria after all"
+    }
+   },
+   {
+    "T": {
+     "@type": "/gno.RefType",
+     "ID": "gno.land/r/bountyrail/bountyrail.BountyStatus"
+    },
+    "V": {
+     "@type": "/gno.StringValue",
+     "value": "submitted"
+    }
+   },
+   {
+    "T": {
+     "@type": "/gno.PrimitiveType",
+     "value": "1024"
+    },
+    "N": "KQAAAAAAAAA="
+   },
+   {
+    "T": {
+     "@type": "/gno.PrimitiveType",
+     "value": "1024"
+    },
+    "N": "KwAAAAAAAAA="
+   }
+  ]
+ }
+}

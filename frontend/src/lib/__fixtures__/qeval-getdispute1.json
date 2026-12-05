@@ -1,0 +1,15 @@
+{
+ "results": [
+  {
+   "T": {
+    "@type": "/gno.RefType",
+    "ID": "gno.land/r/bountyrail/bountyrail.Dispute"
+   },
+   "V": {
+    "@type": "/gno.RefValue",
+    "ObjectID": "04819cac0c2f8832583531444fe27e5be03e0c8c:163",
+    "Hash": "21008411d841042759d4e10276cefd6b1cb496cb"
+   }
+  }
+ ]
+}

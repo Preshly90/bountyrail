@@ -18,6 +18,8 @@ import {
   buildReleaseRewardCall,
   buildRejectContributionCall,
   buildApproveContributionCall,
+  buildOpenDisputeCall,
+  buildResolveDisputeCall,
   buildSubmitContributionCall,
   buildUpdateBountyCall,
 } from "./adena";
@@ -164,4 +166,30 @@ test("buildRejectContributionCall carries the submission id and reason", () => {
   assert.equal(v.func, "RejectContribution");
   assert.deepEqual(v.args, ["2", "does not meet criteria"]);
   assert.equal(v.send, "");
+});
+
+test("buildOpenDisputeCall carries the submission id and reason", () => {
+  const msg = buildOpenDisputeCall(CALLER, 2, "my work also met the criteria");
+  const v = msg.value as unknown as Record<string, unknown>;
+  assert.equal(v.func, "OpenDispute");
+  assert.deepEqual(v.args, ["2", "my work also met the criteria"]);
+  assert.equal(v.send, "");
+});
+
+test("buildResolveDisputeCall carries the dispute id, boolean and reason", () => {
+  const upheld = buildResolveDisputeCall(CALLER, 1, false, "rejection was correct");
+  const v1 = upheld.value as unknown as Record<string, unknown>;
+  assert.equal(v1.func, "ResolveDispute");
+  assert.deepEqual(v1.args, ["1", "false", "rejection was correct"]);
+  assert.equal(v1.send, "");
+  const overturned = buildResolveDisputeCall(
+    CALLER,
+    2,
+    true,
+    "work does meet the criteria after all",
+  );
+  const v2 = overturned.value as unknown as Record<string, unknown>;
+  assert.equal(v2.func, "ResolveDispute");
+  assert.deepEqual(v2.args, ["2", "true", "work does meet the criteria after all"]);
+  assert.equal(v2.send, "");
 });

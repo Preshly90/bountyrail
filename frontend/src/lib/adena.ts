@@ -294,6 +294,46 @@ export function buildRejectContributionCall(
   ]);
 }
 
+// ---------------------------------------------------------------------------
+// Disputes (Phase 6 challenge process)
+// ---------------------------------------------------------------------------
+
+/**
+ * Open a dispute on a rejected submission. Only the submission's own
+ * developer may call it, and only while the submission is rejected — the
+ * realm refuses disputes on pending, approved, disputed or settled
+ * submissions, and refuses a second open dispute on the same bounty.
+ * Opening a dispute locks the bounty: no release, approve or reject
+ * succeeds until the dispute is resolved.
+ */
+export function buildOpenDisputeCall(
+  caller: string,
+  submissionId: number,
+  reason: string,
+): TransactionMessage {
+  return buildMsgCall(caller, "OpenDispute", [String(submissionId), reason]);
+}
+
+/**
+ * Resolve an open dispute. Only the bounty owner (the designated resolver
+ * for the MVP) may call it. overturn=false upholds the rejection (the
+ * submission goes back to rejected, the bounty to its pre-dispute status,
+ * escrow untouched); overturn=true approves the submission with the
+ * resolver's reason, making it releasable exactly once.
+ */
+export function buildResolveDisputeCall(
+  caller: string,
+  disputeId: number,
+  overturn: boolean,
+  reason: string,
+): TransactionMessage {
+  return buildMsgCall(caller, "ResolveDispute", [
+    String(disputeId),
+    overturn ? "true" : "false",
+    reason,
+  ]);
+}
+
 export interface RealmCallResult {
   hash: string;
   gasUsed?: string;

@@ -543,6 +543,148 @@ export async function listSubmissionsForBounty(
 }
 
 // ---------------------------------------------------------------------------
+// Disputes (Phase 6 challenge process)
+// ---------------------------------------------------------------------------
+
+export type DisputeStatus = "open" | "upheld" | "overturned";
+
+export interface Dispute {
+  id: number;
+  submissionId: number;
+  bountyId: number;
+  /** The developer who opened the dispute (must own the submission). */
+  disputer: string;
+  /** Why the rejection is being challenged. */
+  reason: string;
+  status: DisputeStatus;
+  /** The resolver's decision reason (empty while open). */
+  resolution: string;
+  /** The bounty's status before the dispute (restored on uphold). */
+  prevBountyStatus: BountyStatus;
+  openedHeight: number;
+  /** 0 while open. */
+  resolvedHeight: number;
+}
+
+/** Parse a Dispute from qobject_json Fields (positional, struct order):
+ * ID, SubmissionID, BountyID, Disputer, Reason, Status, Resolution,
+ * PrevBountyStatus, OpenedAt, ResolvedAt. */
+export function parseDispute(fields: GnoTypedValue[]): Dispute {
+  if (fields.length !== 10) {
+    throw new GnoQueryError(
+      `unexpected Dispute shape: ${fields.length} fields, expected 10`,
+    );
+  }
+  const [
+    id,
+    submissionId,
+    bountyId,
+    disputer,
+    reason,
+    status,
+    resolution,
+    prevBountyStatus,
+    openedAt,
+    resolvedAt,
+  ] = fields;
+  return {
+    id: gnoIntValue(id),
+    submissionId: gnoIntValue(submissionId),
+    bountyId: gnoIntValue(bountyId),
+    disputer: gnoStringValue(disputer),
+    reason: gnoStringValue(reason),
+    status: gnoStringValue(status) as DisputeStatus,
+    resolution: gnoStringValue(resolution),
+    prevBountyStatus: gnoStringValue(prevBountyStatus) as BountyStatus,
+    openedHeight: gnoIntValue(openedAt),
+    resolvedHeight: gnoIntValue(resolvedAt),
+  };
+}
+
+export async function getDisputeCount(
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<number> {
+  const results = await qevalJSON("GetDisputeCount()", rpcUrl, realmPath);
+  if (results.length !== 1) {
+    throw new GnoQueryError(
+      `GetDisputeCount returned ${results.length} results, expected 1`,
+    );
+  }
+  return gnoIntValue(results[0]);
+}
+
+export async function getDispute(
+  id: number,
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Dispute> {
+  const results = await qevalJSON(`GetDispute(${id})`, rpcUrl, realmPath);
+  if (results.length !== 1) {
+    throw new GnoQueryError(
+      `GetDispute(${id}) returned ${results.length} results, expected 1`,
+    );
+  }
+  const objectId = gnoObjectId(results[0]);
+  const fields = await qobjectJSON(objectId, rpcUrl);
+  return parseDispute(fields);
+}
+
+/** All disputes, newest first. */
+export async function listDisputes(
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Dispute[]> {
+  const count = await getDisputeCount(rpcUrl, realmPath);
+  if (count === 0) return [];
+  const ids = Array.from({ length: count }, (_, i) => i + 1);
+  const out: Dispute[] = [];
+  for (let i = 0; i < ids.length; i += 5) {
+    const batch = await Promise.all(
+      ids.slice(i, i + 5).map((id) =>
+        getDispute(id, rpcUrl, realmPath).catch((err) => {
+          console.warn(`skipping dispute ${id}:`, err);
+          return null;
+        }),
+      ),
+    );
+    for (const d of batch) if (d) out.push(d);
+  }
+  return out.sort((a, b) => b.id - a.id);
+}
+
+/**
+ * The open dispute for a submission, or null when there is none. The realm
+ * panics when no dispute is open for the submission, so a missing dispute
+ * is the normal no-dispute case, not an error.
+ */
+export async function getDisputeBySubmission(
+  submissionId: number,
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Dispute | null> {
+  const results = await qevalJSON(
+    `GetDisputeBySubmission(${submissionId})`,
+    rpcUrl,
+    realmPath,
+  ).catch(() => null);
+  if (!results || results.length !== 1) return null;
+  const objectId = gnoObjectId(results[0]);
+  const fields = await qobjectJSON(objectId, rpcUrl);
+  return parseDispute(fields);
+}
+
+/** Disputes for one bounty, newest first (filtered client-side). */
+export async function listDisputesForBounty(
+  bountyId: number,
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Dispute[]> {
+  const all = await listDisputes(rpcUrl, realmPath);
+  return all.filter((d) => d.bountyId === bountyId);
+}
+
+// ---------------------------------------------------------------------------
 // Developer profile / Contribution Passport (Phase 5)
 // ---------------------------------------------------------------------------
 
@@ -629,14 +771,26 @@ export interface PassportEntry {
   bounty: Bounty | null;
 }
 
+/** One dispute a developer opened, with the records that give it context. */
+export interface PassportDispute {
+  dispute: Dispute;
+  /** The rejected submission that was challenged (null if unreadable). */
+  submission: Submission | null;
+  /** The bounty it was filed against (null if unreadable). */
+  bounty: Bounty | null;
+}
+
 /** A developer's Contribution Passport: the settlement-derived record. */
 export interface Passport {
   profile: DeveloperProfile;
   /** Settled contributions, newest first. Derived ONLY from settlements —
    * a rejected or merely approved-but-unpaid submission never appears. */
   entries: PassportEntry[];
-  /** The developer's disputed submissions (empty until Phase 6 disputes). */
+  /** The developer's submissions currently in disputed status (live state). */
   disputedSubmissions: Submission[];
+  /** The developer's dispute history, newest first — every dispute they
+   * opened, resolved or still open, with its decision and outcome. */
+  disputes: PassportDispute[];
 }
 
 /**
@@ -649,6 +803,7 @@ export function buildPassport(
   settlements: Settlement[],
   submissions: Submission[],
   bounties: Bounty[],
+  disputes: Dispute[] = [],
 ): Passport {
   const entries: PassportEntry[] = settlements
     .filter((s) => s.recipient === profile.address)
@@ -662,7 +817,16 @@ export function buildPassport(
   const disputedSubmissions = submissions
     .filter((s) => s.developer === profile.address && s.status === "disputed")
     .sort((a, b) => b.id - a.id);
-  return { profile, entries, disputedSubmissions };
+  const passportDisputes: PassportDispute[] = disputes
+    .filter((d) => d.disputer === profile.address)
+    .sort((a, b) => b.id - a.id)
+    .map((dispute) => ({
+      dispute,
+      submission:
+        submissions.find((s) => s.id === dispute.submissionId) ?? null,
+      bounty: bounties.find((b) => b.id === dispute.bountyId) ?? null,
+    }));
+  return { profile, entries, disputedSubmissions, disputes: passportDisputes };
 }
 
 /**
@@ -674,13 +838,15 @@ export async function getPassport(
   rpcUrl: string = GNO_RPC_URL,
   realmPath: string = REALM_PATH,
 ): Promise<Passport> {
-  const [profile, settlements, submissions, bounties] = await Promise.all([
-    getDeveloperProfile(address, rpcUrl, realmPath),
-    listSettlements(rpcUrl, realmPath),
-    listSubmissions(rpcUrl, realmPath),
-    listBounties(rpcUrl, realmPath),
-  ]);
-  return buildPassport(profile, settlements, submissions, bounties);
+  const [profile, settlements, submissions, bounties, disputes] =
+    await Promise.all([
+      getDeveloperProfile(address, rpcUrl, realmPath),
+      listSettlements(rpcUrl, realmPath),
+      listSubmissions(rpcUrl, realmPath),
+      listBounties(rpcUrl, realmPath),
+      listDisputes(rpcUrl, realmPath),
+    ]);
+  return buildPassport(profile, settlements, submissions, bounties, disputes);
 }
 
 // ---------------------------------------------------------------------------

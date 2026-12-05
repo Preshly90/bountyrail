@@ -21,10 +21,12 @@ import {
   isGnoAddress,
   parseBounty,
   parseDeveloperProfile,
+  parseDispute,
   parseSettlement,
   parseSubmission,
   type Bounty,
   type DeveloperProfile,
+  type Dispute,
   type GnoTypedValue,
   type Settlement,
   type Submission,
@@ -393,4 +395,148 @@ test("buildPassport accumulates multiple settlements and lists disputes separate
   );
   assert.equal(other.entries.length, 0);
   assert.deepEqual(other.disputedSubmissions, []);
+});
+
+test("parseDispute decodes the real qobject fixtures (dispute #1 upheld, #2 overturned)", () => {
+  const payload1 = loadFixture("qobject-dispute1.json") as {
+    value: { Fields: GnoTypedValue[] };
+  };
+  const d1 = parseDispute(payload1.value.Fields);
+  assert.equal(d1.id, 1);
+  assert.equal(d1.submissionId, 2);
+  assert.equal(d1.bountyId, 1);
+  assert.equal(d1.disputer, DEV_B);
+  assert.equal(d1.reason, "my work also met the criteria");
+  assert.equal(d1.status, "upheld");
+  assert.equal(d1.resolution, "rejection was correct");
+  assert.equal(d1.prevBountyStatus, "approved");
+  assert.equal(d1.openedHeight, 25);
+  assert.equal(d1.resolvedHeight, 27);
+
+  const payload2 = loadFixture("qobject-dispute2.json") as {
+    value: { Fields: GnoTypedValue[] };
+  };
+  const d2 = parseDispute(payload2.value.Fields);
+  assert.equal(d2.id, 2);
+  assert.equal(d2.submissionId, 4);
+  assert.equal(d2.bountyId, 2);
+  assert.equal(d2.disputer, DEV_B);
+  assert.equal(d2.reason, "the reviewer missed the README I added");
+  assert.equal(d2.status, "overturned");
+  assert.equal(d2.resolution, "work does meet the criteria after all");
+  assert.equal(d2.prevBountyStatus, "submitted");
+  assert.equal(d2.openedHeight, 41);
+  assert.equal(d2.resolvedHeight, 43);
+
+  const qeval1 = loadFixture("qeval-getdispute1.json") as {
+    results: GnoTypedValue[];
+  };
+  assert.equal(qeval1.results.length, 1);
+  assert.equal(
+    gnoObjectId(qeval1.results[0]),
+    "04819cac0c2f8832583531444fe27e5be03e0c8c:163",
+  );
+});
+
+test("parseDispute rejects a wrong field count", () => {
+  assert.throws(() => parseDispute([]), /expected 10/);
+});
+
+test("buildPassport lists dispute history with its decision and outcome", () => {
+  const { profile, settlements, submissions, bounties } = passportRecords();
+  const disputes: Dispute[] = [
+    {
+      id: 1,
+      submissionId: 2,
+      bountyId: 1,
+      disputer: DEV_B,
+      reason: "my work also met the criteria",
+      status: "upheld",
+      resolution: "rejection was correct",
+      prevBountyStatus: "approved",
+      openedHeight: 25,
+      resolvedHeight: 27,
+    },
+    {
+      id: 2,
+      submissionId: 4,
+      bountyId: 2,
+      disputer: DEV_B,
+      reason: "the reviewer missed the README I added",
+      status: "overturned",
+      resolution: "work does meet the criteria after all",
+      prevBountyStatus: "submitted",
+      openedHeight: 41,
+      resolvedHeight: 43,
+    },
+  ];
+  const profileB: DeveloperProfile = {
+    address: DEV_B,
+    completed: 1,
+    totalEarnedUgnot: 1_000_000,
+    submissions: 2,
+  };
+  // Submission #4 is dev B's rejected submission that was overturned and
+  // then settled; settlement #2 is its payment.
+  const submissions2: Submission[] = [
+    ...submissions,
+    {
+      id: 4,
+      bountyId: 2,
+      developer: DEV_B,
+      evidenceHash: "bafyprobehash2d",
+      evidenceRef: "https://example.invalid/evidence-2d",
+      status: "approved",
+      reason: "work does meet the criteria after all",
+      createdHeight: 37,
+      decidedHeight: 43,
+    },
+  ];
+  const settlements2: Settlement[] = [
+    ...settlements,
+    {
+      id: 2,
+      submissionId: 4,
+      bountyId: 2,
+      recipient: DEV_B,
+      amountUgnot: 1_000_000,
+      paidHeight: 45,
+    },
+  ];
+  const passport = buildPassport(
+    profileB,
+    settlements2,
+    submissions2,
+    bounties,
+    disputes,
+  );
+  // Both disputes belong to dev B, newest first, each joined to its
+  // submission and bounty. Disputes never become reputation entries.
+  assert.deepEqual(
+    passport.disputes.map((d) => d.dispute.id),
+    [2, 1],
+  );
+  assert.equal(passport.disputes[0].dispute.status, "overturned");
+  assert.equal(passport.disputes[0].submission?.id, 4);
+  assert.equal(passport.disputes[0].bounty?.id, 2);
+  assert.equal(passport.disputes[1].dispute.status, "upheld");
+  assert.equal(passport.disputes[1].submission?.id, 2);
+  assert.equal(passport.disputes[1].bounty?.id, 1);
+  assert.equal(passport.entries.length, 1);
+  assert.ok(!passport.entries.some((e) => e.submission?.id === 2));
+  // Another developer's disputes never leak into this passport.
+  const other = buildPassport(
+    profile,
+    settlements,
+    submissions,
+    bounties,
+    disputes,
+  );
+  assert.deepEqual(other.disputes, []);
+});
+
+test("buildPassport with no disputes keeps an empty dispute history", () => {
+  const { profile, settlements, submissions, bounties } = passportRecords();
+  const passport = buildPassport(profile, settlements, submissions, bounties);
+  assert.deepEqual(passport.disputes, []);
 });

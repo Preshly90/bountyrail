@@ -33,6 +33,7 @@ func resetState() {
 	submissions = nil
 	settlements = nil
 	profiles = nil
+	disputes = nil
 }
 
 func mustCreate(t *testing.T, caller address) int {
@@ -733,5 +734,396 @@ func TestProfileUpdatedOnSettlement(cur realm, t *testing.T) {
 	// Another developer's record is untouched.
 	if q := GetDeveloperProfile(other); q.Completed != 0 || q.TotalEarned != 0 || q.Submissions != 0 {
 		t.Fatalf("other developer's profile polluted: %+v", q)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// Phase 6 — disputes: challenge a rejection, lock settlement, resolve
+// ---------------------------------------------------------------------------
+
+// mustReject drives a bounty to a rejected submission and returns the
+// submission ID. The bounty ends in StatusSubmitted.
+func mustReject(t *testing.T, id int, who address) int {
+	sid, err := submitContribution(who, id, "bafyexample", "https://example.com/pr/1")
+	if err != nil {
+		t.Fatalf("submitContribution failed: %v", err)
+	}
+	if err := rejectContribution(reviewer, sid, "does not meet criteria"); err != nil {
+		t.Fatalf("rejectContribution failed: %v", err)
+	}
+	return sid
+}
+
+func TestOpenDisputeRequiresRejected(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	// A pending submission has no decision to challenge.
+	sid, err := submitContribution(dev, id, "bafyexample", "https://example.com/pr/1")
+	if err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	if _, err := openDispute(dev, sid, "my work is fine"); err != errBadStatus {
+		t.Fatalf("dispute on pending submission: expected errBadStatus, got %v", err)
+	}
+	// An approved submission is on its way to payment — no grievance.
+	if err := approveContribution(reviewer, sid, "good work"); err != nil {
+		t.Fatalf("approve failed: %v", err)
+	}
+	if _, err := openDispute(dev, sid, "pay me faster"); err != errBadStatus {
+		t.Fatalf("dispute on approved submission: expected errBadStatus, got %v", err)
+	}
+	// A rejected submission can be disputed.
+	id2 := mustCreate(t, owner)
+	fundAndOpen(t, id2)
+	sid2 := mustReject(t, id2, dev)
+	did, err := openDispute(dev, sid2, "the reviewer missed the README")
+	if err != nil {
+		t.Fatalf("openDispute failed: %v", err)
+	}
+	if did != 1 || GetDisputeCount() != 1 {
+		t.Fatalf("expected dispute #1, got %d (count %d)", did, GetDisputeCount())
+	}
+}
+
+func TestOpenDisputeOnlyDeveloper(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid := mustReject(t, id, dev)
+	// The reviewer, the owner and another developer all lack standing:
+	// only the rejected developer may challenge the rejection.
+	for _, caller := range []address{reviewer, owner, other} {
+		if _, err := openDispute(caller, sid, "not fair"); err != errNotDisputer {
+			t.Fatalf("dispute by %s: expected errNotDisputer, got %v", caller, err)
+		}
+	}
+	if _, err := openDispute(dev, 999, "no such submission"); err != errSubmissionNotFound {
+		t.Fatalf("dispute on missing submission: expected errSubmissionNotFound, got %v", err)
+	}
+}
+
+func TestOpenDisputeReasonValidation(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid := mustReject(t, id, dev)
+	if _, err := openDispute(dev, sid, "   "); err != errEmptyReason {
+		t.Fatalf("empty dispute reason: expected errEmptyReason, got %v", err)
+	}
+	long := ""
+	for i := 0; i < 1001; i++ {
+		long += "x"
+	}
+	if _, err := openDispute(dev, sid, long); err != errInputTooLong {
+		t.Fatalf("overlong dispute reason: expected errInputTooLong, got %v", err)
+	}
+	if GetDisputeCount() != 0 {
+		t.Fatalf("refused dispute created a record")
+	}
+}
+
+func TestOpenDisputeLocksSettlement(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	// Two submissions: dev wins, other loses.
+	sid1, err := submitContribution(dev, id, "bafyone", "https://example.com/pr/1")
+	if err != nil {
+		t.Fatalf("submit 1 failed: %v", err)
+	}
+	sid2, err := submitContribution(other, id, "bafytwo", "https://example.com/pr/2")
+	if err != nil {
+		t.Fatalf("submit 2 failed: %v", err)
+	}
+	if err := approveContribution(reviewer, sid1, "winner"); err != nil {
+		t.Fatalf("approve failed: %v", err)
+	}
+	if err := rejectContribution(reviewer, sid2, "another submission won"); err != nil {
+		t.Fatalf("reject failed: %v", err)
+	}
+	if _, err := openDispute(other, sid2, "my work also met the criteria"); err != nil {
+		t.Fatalf("openDispute failed: %v", err)
+	}
+	// The lock: the bounty is Disputed, the submission is disputed, and
+	// the approved submission cannot be paid while the dispute is open.
+	// (releaseReward is exercised live in TestDisputeLockEndToEnd; here
+	// the state is what the lock reads.)
+	if b := GetBounty(id); b.Status != StatusDisputed {
+		t.Fatalf("expected bounty Disputed, got %s", b.Status)
+	}
+	if s := GetSubmission(sid2); s.Status != SubDisputed {
+		t.Fatalf("expected submission disputed, got %s", s.Status)
+	}
+	d := GetDispute(1)
+	if d.PrevBountyStatus != StatusApproved || d.Disputer != other {
+		t.Fatalf("dispute record wrong: %+v", d)
+	}
+	// The disputed developer cannot resubmit while the dispute is open:
+	// the bounty is Disputed, so no new submission is accepted at all
+	// (the status check fires before the duplicate check).
+	if _, err := submitContribution(other, id, "bafythree", "https://example.com/pr/3"); err != errNotOpen {
+		t.Fatalf("resubmit during dispute: expected errNotOpen, got %v", err)
+	}
+	// A second dispute on the same bounty is refused while one is open.
+	id2 := mustCreate(t, owner)
+	fundAndOpen(t, id2)
+	sid3 := mustReject(t, id2, dev)
+	_ = sid3
+	// (sid3 is on a different bounty, so it may be disputed — but the
+	// first bounty's dispute does not block it.)
+	if _, err := openDispute(dev, sid3, "also wrong"); err != nil {
+		t.Fatalf("dispute on a different bounty failed: %v", err)
+	}
+}
+
+// TestDisputeLockEndToEnd proves the settlement lock with real money
+// movement: an approved submission cannot be paid while another
+// submission's dispute is open, and pays exactly once after the dispute
+// is upheld.
+func TestDisputeLockEndToEnd(cur realm, t *testing.T) {
+	resetState()
+	testing.SetRealm(testing.NewUserRealm(owner))
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid1, err := submitContribution(dev, id, "bafyone", "https://example.com/pr/1")
+	if err != nil {
+		t.Fatalf("submit 1 failed: %v", err)
+	}
+	sid2, err := submitContribution(other, id, "bafytwo", "https://example.com/pr/2")
+	if err != nil {
+		t.Fatalf("submit 2 failed: %v", err)
+	}
+	if err := approveContribution(reviewer, sid1, "winner"); err != nil {
+		t.Fatalf("approve failed: %v", err)
+	}
+	if err := rejectContribution(reviewer, sid2, "another submission won"); err != nil {
+		t.Fatalf("reject failed: %v", err)
+	}
+	testing.IssueCoins(cur.Address(), exactFunding())
+	rb := banker.NewReadonlyBanker()
+	devBefore := rb.GetCoin(dev, "ugnot")
+	did, err := openDispute(other, sid2, "my work also met the criteria")
+	if err != nil {
+		t.Fatalf("openDispute failed: %v", err)
+	}
+	// Release refused while the dispute is open — and no funds move.
+	if err := releaseReward(cur, sid1); err != errDisputed {
+		t.Fatalf("release during dispute: expected errDisputed, got %v", err)
+	}
+	if rb.GetCoin(dev, "ugnot") != devBefore {
+		t.Fatalf("disputed release moved funds")
+	}
+	// Uphold the rejection: the bounty resumes as Approved, the
+	// submission returns to Rejected, escrow intact.
+	if err := resolveDispute(owner, did, false, "rejection was correct"); err != nil {
+		t.Fatalf("resolve (uphold) failed: %v", err)
+	}
+	if b := GetBounty(id); b.Status != StatusApproved {
+		t.Fatalf("expected bounty Approved after uphold, got %s", b.Status)
+	}
+	if s := GetSubmission(sid2); s.Status != SubRejected {
+		t.Fatalf("expected submission rejected after uphold, got %s", s.Status)
+	}
+	if b := GetBounty(id); b.FundedAmount != 1000000 {
+		t.Fatalf("uphold changed the escrow: %+v", b)
+	}
+	// The release now goes through, exactly once.
+	if err := releaseReward(cur, sid1); err != nil {
+		t.Fatalf("release after uphold failed: %v", err)
+	}
+	if rb.GetCoin(dev, "ugnot") != devBefore+1000000 {
+		t.Fatalf("developer was not paid exactly the budget")
+	}
+	if err := releaseReward(cur, sid1); err != errAlreadyPaid {
+		t.Fatalf("second release: expected errAlreadyPaid, got %v", err)
+	}
+}
+
+// TestDisputeOverturn proves the overturn path end to end: the rejected
+// submission becomes approved and releasable, pays exactly once, and the
+// developer's Passport record updates on that settlement.
+func TestDisputeOverturn(cur realm, t *testing.T) {
+	resetState()
+	testing.SetRealm(testing.NewUserRealm(owner))
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid := mustReject(t, id, dev)
+	testing.IssueCoins(cur.Address(), exactFunding())
+	rb := banker.NewReadonlyBanker()
+	devBefore := rb.GetCoin(dev, "ugnot")
+	did, err := openDispute(dev, sid, "the reviewer missed the README I added")
+	if err != nil {
+		t.Fatalf("openDispute failed: %v", err)
+	}
+	if err := resolveDispute(owner, did, true, "work does meet the criteria after all"); err != nil {
+		t.Fatalf("resolve (overturn) failed: %v", err)
+	}
+	s := GetSubmission(sid)
+	if s.Status != SubApproved || s.Reason != "work does meet the criteria after all" {
+		t.Fatalf("overturn did not approve the submission: %+v", s)
+	}
+	if b := GetBounty(id); b.Status != StatusApproved {
+		t.Fatalf("expected bounty Approved after overturn, got %s", b.Status)
+	}
+	d := GetDispute(did)
+	if d.Status != DisputeOverturned || d.Resolution != "work does meet the criteria after all" || d.ResolvedAt == 0 {
+		t.Fatalf("dispute record wrong after overturn: %+v", d)
+	}
+	if err := releaseReward(cur, sid); err != nil {
+		t.Fatalf("release after overturn failed: %v", err)
+	}
+	if rb.GetCoin(dev, "ugnot") != devBefore+1000000 {
+		t.Fatalf("developer was not paid exactly the budget")
+	}
+	p := GetDeveloperProfile(dev)
+	if p.Completed != 1 || p.TotalEarned != 1000000 {
+		t.Fatalf("overturned settlement did not update the Passport record: %+v", p)
+	}
+	if err := releaseReward(cur, sid); err != errAlreadyPaid {
+		t.Fatalf("second release: expected errAlreadyPaid, got %v", err)
+	}
+}
+
+func TestResolveOnlyOwner(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid := mustReject(t, id, dev)
+	did, err := openDispute(dev, sid, "not fair")
+	if err != nil {
+		t.Fatalf("openDispute failed: %v", err)
+	}
+	// The reviewer cannot judge their own decision; neither can the
+	// developer or a bystander.
+	for _, caller := range []address{reviewer, dev, other} {
+		if err := resolveDispute(caller, did, false, "upheld"); err != errNotResolver {
+			t.Fatalf("resolve by %s: expected errNotResolver, got %v", caller, err)
+		}
+	}
+	// Resolving a missing dispute, and resolving twice, are refused.
+	if err := resolveDispute(owner, 999, false, "nope"); err != errDisputeNotFound {
+		t.Fatalf("resolve missing dispute: expected errDisputeNotFound, got %v", err)
+	}
+	if err := resolveDispute(owner, did, false, "rejection was correct"); err != nil {
+		t.Fatalf("owner resolve failed: %v", err)
+	}
+	if err := resolveDispute(owner, did, false, "again"); err != errBadStatus {
+		t.Fatalf("double resolve: expected errBadStatus, got %v", err)
+	}
+}
+
+func TestDoubleDisputeRefused(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid := mustReject(t, id, dev)
+	if _, err := openDispute(dev, sid, "first dispute"); err != nil {
+		t.Fatalf("first dispute failed: %v", err)
+	}
+	// The same submission cannot be disputed twice while one is open
+	// (its status is Disputed now, not Rejected).
+	if _, err := openDispute(dev, sid, "second dispute"); err != errBadStatus {
+		t.Fatalf("double dispute: expected errBadStatus, got %v", err)
+	}
+	// After the dispute is upheld the submission is Rejected again — but
+	// the resolver's decision is final, so a second challenge of the
+	// same submission is refused.
+	if err := resolveDispute(owner, 1, false, "rejection was correct"); err != nil {
+		t.Fatalf("resolve failed: %v", err)
+	}
+	if _, err := openDispute(dev, sid, "still not fair"); err != errAlreadyDisputed {
+		t.Fatalf("re-dispute after resolution: expected errAlreadyDisputed, got %v", err)
+	}
+}
+
+func TestDisputeOnPaidRefused(t *testing.T) {
+	resetState()
+	// A settled submission is final: it is Approved, not Rejected, and
+	// its bounty is Paid — neither state allows a dispute.
+	sid := mustSubmitApproved(t, mustCreate(t, owner))
+	if _, err := openDispute(dev, sid, "pay me more"); err != errBadStatus {
+		t.Fatalf("dispute on approved submission: expected errBadStatus, got %v", err)
+	}
+	// A rejected submission on a Closed bounty (refunded after the
+	// rejection) is also undisputable: the escrow is gone.
+	id2 := mustCreate(t, owner)
+	fundAndOpen(t, id2)
+	sid2 := mustReject(t, id2, dev)
+	// Refund needs no pending/approved submissions; the rejected one
+	// does not block it. The realm has no coins here, but refundBounty
+	// is exercised with a live banker elsewhere; here the status gate
+	// is what matters, so seed the close directly.
+	b := bounties[1]
+	b.FundedAmount = 0
+	b.Status = StatusClosed
+	_ = sid2
+	if _, err := openDispute(dev, sid2, "too late"); err != errBadStatus {
+		t.Fatalf("dispute on closed bounty: expected errBadStatus, got %v", err)
+	}
+}
+
+func TestOverturnWithOtherApprovedRefused(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid1, err := submitContribution(dev, id, "bafyone", "https://example.com/pr/1")
+	if err != nil {
+		t.Fatalf("submit 1 failed: %v", err)
+	}
+	sid2, err := submitContribution(other, id, "bafytwo", "https://example.com/pr/2")
+	if err != nil {
+		t.Fatalf("submit 2 failed: %v", err)
+	}
+	if err := approveContribution(reviewer, sid1, "winner"); err != nil {
+		t.Fatalf("approve failed: %v", err)
+	}
+	if err := rejectContribution(reviewer, sid2, "another submission won"); err != nil {
+		t.Fatalf("reject failed: %v", err)
+	}
+	did, err := openDispute(other, sid2, "my work also met the criteria")
+	if err != nil {
+		t.Fatalf("openDispute failed: %v", err)
+	}
+	// Overturning would create two approved submissions on a
+	// single-winner bounty — refused. The resolver must uphold.
+	if err := resolveDispute(owner, did, true, "actually both were good"); err != errAlreadyApproved {
+		t.Fatalf("overturn with another approved: expected errAlreadyApproved, got %v", err)
+	}
+	// The dispute is still open after the refused resolution, and
+	// upholding it still works.
+	if d := GetDispute(did); d.Status != DisputeOpen {
+		t.Fatalf("refused overturn closed the dispute: %+v", d)
+	}
+	if err := resolveDispute(owner, did, false, "one winner only"); err != nil {
+		t.Fatalf("uphold after refused overturn failed: %v", err)
+	}
+}
+
+func TestRejectBlockedWhileDisputed(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid1, err := submitContribution(dev, id, "bafyone", "https://example.com/pr/1")
+	if err != nil {
+		t.Fatalf("submit 1 failed: %v", err)
+	}
+	sid2, err := submitContribution(other, id, "bafytwo", "https://example.com/pr/2")
+	if err != nil {
+		t.Fatalf("submit 2 failed: %v", err)
+	}
+	if err := rejectContribution(reviewer, sid2, "not good enough"); err != nil {
+		t.Fatalf("reject failed: %v", err)
+	}
+	if _, err := openDispute(other, sid2, "wrong call"); err != nil {
+		t.Fatalf("openDispute failed: %v", err)
+	}
+	// No new decisions while the dispute is open — approve and reject
+	// both name the dispute.
+	if err := approveContribution(reviewer, sid1, "winner"); err != errDisputed {
+		t.Fatalf("approve during dispute: expected errDisputed, got %v", err)
+	}
+	if err := rejectContribution(reviewer, sid1, "also no"); err != errDisputed {
+		t.Fatalf("reject during dispute: expected errDisputed, got %v", err)
 	}
 }

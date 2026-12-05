@@ -12,8 +12,10 @@ import { shortAddress, useWallet } from "../../../src/components/WalletProvider"
 import { TX_INDEXER_URL, REALM_PATH, realmWebUrl } from "../../../src/lib/config";
 import {
   buildApproveContributionCall,
+  buildOpenDisputeCall,
   buildRejectContributionCall,
   buildReleaseRewardCall,
+  buildResolveDisputeCall,
   callRealm,
   ensureNetwork,
 } from "../../../src/lib/adena";
@@ -24,9 +26,11 @@ import {
   getBounty,
   getChainInfo,
   getSettlement,
+  listDisputesForBounty,
   listSubmissionsForBounty,
   pollUntil,
   type Bounty,
+  type Dispute,
   type Settlement,
   type Submission,
 } from "../../../src/lib/gno";
@@ -40,11 +44,13 @@ export default function ReviewPage({
   const [id, setId] = useState<number | null>(null);
   const [bounty, setBounty] = useState<Bounty | null>(null);
   const [submissions, setSubmissions] = useState<Submission[]>([]);
+  const [disputes, setDisputes] = useState<Dispute[]>([]);
   const [settlements, setSettlements] = useState<Map<number, Settlement>>(new Map());
   const [error, setError] = useState<string | null>(null);
   const [chainHeight, setChainHeight] = useState<number | null>(null);
   const [blockTime, setBlockTime] = useState(3.4);
   const [reasons, setReasons] = useState<Record<number, string>>({});
+  const [resolveReasons, setResolveReasons] = useState<Record<number, string>>({});
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
@@ -67,6 +73,8 @@ export default function ReviewPage({
       if (info) setChainHeight(info.height);
       const subs = await listSubmissionsForBounty(bountyId).catch(() => []);
       setSubmissions(subs);
+      const disps = await listDisputesForBounty(bountyId).catch(() => []);
+      setDisputes(disps);
       const settled = new Map<number, Settlement>();
       for (const s of subs) {
         if (s.status === "approved") {
@@ -86,7 +94,9 @@ export default function ReviewPage({
   }, [id, load]);
 
   const isReviewer = !!address && !!bounty && address === bounty.reviewer;
+  const isOwner = !!address && !!bounty && address === bounty.owner;
   const isDisputed = bounty?.status === "disputed";
+  const openDispute = disputes.find((d) => d.status === "open") ?? null;
 
   function setReason(submissionId: number, value: string) {
     setReasons((prev) => ({ ...prev, [submissionId]: value }));
@@ -104,6 +114,8 @@ export default function ReviewPage({
         intervalMs: 2_000,
       });
       setSubmissions(updated);
+      const disps = await listDisputesForBounty(id).catch(() => []);
+      setDisputes(disps);
       // Refresh settlements too: a release may have landed.
       const settled = new Map<number, Settlement>();
       for (const s of updated) {
@@ -169,6 +181,68 @@ export default function ReviewPage({
       setTxHash(result.hash);
       await refreshAfter("Reject", (subs) =>
         subs.some((s) => s.id === submission.id && s.status === "rejected"),
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function onOpenDispute(submission: Submission) {
+    if (!bounty || !address || id === null) return;
+    const reason = (reasons[submission.id] ?? "").trim();
+    if (!reason) {
+      return setActionError("A reason is required to open a dispute.");
+    }
+    if (reason.length > 1000) {
+      return setActionError("Reason must be at most 1000 characters.");
+    }
+    setActionError(null);
+    setActionMsg(null);
+    setTxHash(null);
+    setBusyId(submission.id);
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildOpenDisputeCall(address, submission.id, reason),
+      );
+      setTxHash(result.hash);
+      await refreshAfter("Dispute opened", (subs) =>
+        subs.some((s) => s.id === submission.id && s.status === "disputed"),
+      );
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  async function onResolveDispute(dispute: Dispute, overturn: boolean) {
+    if (!bounty || !address || id === null) return;
+    const reason = (resolveReasons[dispute.id] ?? "").trim();
+    if (!reason) {
+      return setActionError("A reason is required to resolve a dispute.");
+    }
+    if (reason.length > 1000) {
+      return setActionError("Reason must be at most 1000 characters.");
+    }
+    setActionError(null);
+    setActionMsg(null);
+    setTxHash(null);
+    setBusyId(dispute.submissionId);
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildResolveDisputeCall(address, dispute.id, overturn, reason),
+      );
+      setTxHash(result.hash);
+      await refreshAfter(overturn ? "Dispute overturned" : "Dispute upheld", (subs) =>
+        subs.some(
+          (s) =>
+            s.id === dispute.submissionId &&
+            s.status === (overturn ? "approved" : "rejected"),
+        ),
       );
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -275,6 +349,16 @@ export default function ReviewPage({
         <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
           This bounty is disputed — settlement is locked until the dispute is
           resolved. No reward can be released while the dispute is open.
+          {openDispute && (
+            <span className="mt-2 block text-amber-100">
+              Dispute #{openDispute.id} on submission #
+              {openDispute.submissionId} by{" "}
+              <span className="font-mono" title={openDispute.disputer}>
+                {shortAddress(openDispute.disputer)}
+              </span>
+              : “{openDispute.reason}” — only the bounty owner can resolve it.
+            </span>
+          )}
         </div>
       )}
 
@@ -468,6 +552,137 @@ export default function ReviewPage({
                     {st.paidHeight}. A second release is refused on-chain.
                   </p>
                 )}
+
+                {s.status === "rejected" &&
+                  address === s.developer &&
+                  !disputes.some((d) => d.submissionId === s.id) && (
+                    <div className="mt-4 flex flex-col gap-3 rounded-lg border border-amber-400/30 bg-amber-400/5 px-4 py-3">
+                      <p className="text-sm text-zinc-300">
+                        This submission was rejected. If the decision was
+                        wrong, challenge it — opening a dispute locks the
+                        bounty&apos;s settlement until the bounty owner
+                        resolves it. A resolved dispute is final.
+                      </p>
+                      <label className="flex flex-col gap-1 text-sm">
+                        <span className="font-medium text-zinc-200">
+                          Why the rejection was wrong
+                        </span>
+                        <input
+                          value={reasons[s.id] ?? ""}
+                          onChange={(e) => setReason(s.id, e.target.value)}
+                          placeholder="What the reviewer missed"
+                          className={inputCls}
+                          maxLength={1000}
+                        />
+                      </label>
+                      <div>
+                        <button
+                          type="button"
+                          onClick={() => void onOpenDispute(s)}
+                          disabled={
+                            busyId !== null || walletStatus !== "connected"
+                          }
+                          className="rounded-lg border border-amber-400/50 px-5 py-2.5 font-medium text-amber-200 hover:bg-amber-400/10 disabled:opacity-60"
+                        >
+                          {busyId === s.id ? "Working…" : "Open a dispute"}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                {disputes
+                  .filter(
+                    (d) => d.submissionId === s.id && d.status === "open",
+                  )
+                  .map((d) => (
+                    <div
+                      key={d.id}
+                      className="mt-4 flex flex-col gap-3 rounded-lg border border-amber-400/30 bg-amber-400/5 px-4 py-3"
+                    >
+                      <p className="text-sm text-zinc-200">
+                        Dispute #{d.id} — opened by{" "}
+                        <span className="font-mono" title={d.disputer}>
+                          {shortAddress(d.disputer)}
+                        </span>{" "}
+                        at block {d.openedHeight}: “{d.reason}”
+                      </p>
+                      {isOwner ? (
+                        <>
+                          <label className="flex flex-col gap-1 text-sm">
+                            <span className="font-medium text-zinc-200">
+                              Your decision reason
+                            </span>
+                            <input
+                              value={resolveReasons[d.id] ?? ""}
+                              onChange={(e) =>
+                                setResolveReasons((prev) => ({
+                                  ...prev,
+                                  [d.id]: e.target.value,
+                                }))
+                              }
+                              placeholder="Why the rejection stands, or why it was wrong"
+                              className={inputCls}
+                              maxLength={1000}
+                            />
+                          </label>
+                          <div className="flex flex-wrap gap-3">
+                            <button
+                              type="button"
+                              onClick={() => void onResolveDispute(d, false)}
+                              disabled={busyId !== null}
+                              className="rounded-lg border border-red-400/50 px-5 py-2.5 font-medium text-red-300 hover:bg-red-400/10 disabled:opacity-60"
+                            >
+                              {busyId === s.id
+                                ? "Working…"
+                                : "Uphold rejection"}
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => void onResolveDispute(d, true)}
+                              disabled={busyId !== null}
+                              className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
+                            >
+                              {busyId === s.id
+                                ? "Working…"
+                                : "Overturn — approve"}
+                            </button>
+                          </div>
+                          <p className="text-xs text-zinc-500">
+                            Upholding keeps the rejection and restores the
+                            bounty; overturning approves the submission, and
+                            its reward can then be released exactly once.
+                          </p>
+                        </>
+                      ) : (
+                        <p className="text-xs text-zinc-500">
+                          Only the bounty owner can resolve this dispute.
+                        </p>
+                      )}
+                    </div>
+                  ))}
+
+                {disputes
+                  .filter(
+                    (d) => d.submissionId === s.id && d.status !== "open",
+                  )
+                  .map((d) => (
+                    <p
+                      key={d.id}
+                      className="mt-4 text-sm text-zinc-300"
+                    >
+                      Dispute #{d.id}{" "}
+                      <span
+                        className={
+                          d.status === "overturned"
+                            ? "font-medium text-emerald-400"
+                            : "font-medium text-amber-300"
+                        }
+                      >
+                        {d.status}
+                      </span>{" "}
+                      at block {d.resolvedHeight}: {d.resolution}
+                    </p>
+                  ))}
               </li>
             );
           })}
@@ -505,7 +720,7 @@ export default function ReviewPage({
         </a>
       </p>
 
-      <PhaseNotice text="Phase 4: review is live — the authorized reviewer approves or rejects with a recorded reason, and an approved reward releases exactly once from this page. Rejection never pays and never releases escrow. Disputes land in Phase 6; a disputed bounty cannot pay out." />
+      <PhaseNotice text="Phase 6: disputes are live — a developer whose submission was rejected can challenge the decision from this page, which locks the bounty until the bounty owner resolves it. Upholding keeps the rejection; overturning approves the submission and makes its reward releasable exactly once. A resolved dispute is final." />
     </div>
   );
 }

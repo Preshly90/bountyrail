@@ -7,6 +7,7 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import { shortAddress } from "../../../src/components/WalletProvider";
 import { GNO_CHAIN_ID, GNO_RPC_URL, REALM_PATH, realmWebUrl } from "../../../src/lib/config";
 import {
   RealmNotDeployedError,
@@ -286,31 +287,66 @@ export default function PassportPage({
 
           <div>
             <h2 className="text-xl font-semibold">Dispute history</h2>
-            {passport.disputedSubmissions.length === 0 ? (
+            {passport.disputes.length === 0 ? (
               <p className="mt-2 rounded-xl border border-dashed border-zinc-700 p-5 text-sm text-zinc-500">
-                No disputes on record for this developer. Disputes arrive
-                with the Phase 6 challenge process — until then a submission
-                can only be pending, approved or rejected.
+                No disputes on record for this developer. A dispute appears
+                here once a developer challenges a rejection — with who
+                disputed, what was decided and the outcome.
               </p>
             ) : (
               <div className="mt-4 flex flex-col gap-4">
-                {passport.disputedSubmissions.map((s) => (
+                {passport.disputes.map(({ dispute: d, submission: s, bounty: b }) => (
                   <article
-                    key={s.id}
-                    className="rounded-xl border border-red-400/40 bg-red-400/5 p-5"
+                    key={d.id}
+                    className="rounded-xl border border-amber-400/40 bg-amber-400/5 p-5"
                   >
                     <p className="font-semibold">
-                      Submission #{s.id} on{" "}
+                      Dispute #{d.id} · submission #{d.submissionId} on{" "}
                       <Link
-                        href={`/bounties/${s.bountyId}`}
+                        href={`/bounties/${d.bountyId}`}
                         className="text-emerald-400 underline"
                       >
-                        bounty #{s.bountyId}
+                        bounty #{d.bountyId}
                       </Link>
+                      {b ? ` — ${b.title}` : ""}
                     </p>
                     <p className="mt-1 text-sm text-zinc-400">
-                      Disputed · submitted at block {s.createdHeight}
-                      {s.reason ? ` · ${s.reason}` : ""}
+                      Disputed by{" "}
+                      <span className="font-mono" title={d.disputer}>
+                        {shortAddress(d.disputer)}
+                      </span>{" "}
+                      at block {d.openedHeight}: “{d.reason}”
+                    </p>
+                    {s && (
+                      <p className="mt-1 text-sm text-zinc-400">
+                        The submission was rejected
+                        {s.reason ? ` — ${s.reason}` : ""} and challenged.
+                      </p>
+                    )}
+                    <p className="mt-2 text-sm">
+                      <span
+                        className={
+                          d.status === "overturned"
+                            ? "font-medium text-emerald-400"
+                            : d.status === "upheld"
+                              ? "font-medium text-amber-300"
+                              : "font-medium text-zinc-200"
+                        }
+                      >
+                        {d.status === "open"
+                          ? "Still open — settlement is locked"
+                          : d.status === "overturned"
+                            ? "Overturned — the rejection was wrong, the submission was approved"
+                            : "Upheld — the rejection stands"}
+                      </span>
+                      {d.resolution && (
+                        <span className="text-zinc-300">
+                          {" "}
+                          — {d.resolution}
+                          {d.resolvedHeight > 0 &&
+                            ` (block ${d.resolvedHeight})`}
+                        </span>
+                      )}
                     </p>
                   </article>
                 ))}
