@@ -22,6 +22,7 @@ import {
   getChainInfo,
   gnotToUgnot,
   pollUntil,
+  actionLanded,
 } from "../../../src/lib/gno";
 import { notifyChainChanged } from "../../../src/lib/chainRefresh";
 
@@ -91,6 +92,9 @@ export default function CreateBountyPage() {
     }
 
     setBusy(true);
+    // The pre-call count, read up front so the failure check below can
+    // tell whether the bounty was created despite a wallet error.
+    let before = 0;
     try {
       await ensureNetwork();
       setProgress("Reading the current block height…");
@@ -103,7 +107,7 @@ export default function CreateBountyPage() {
         info.height,
         blockTime,
       );
-      const before = await getBountyCount();
+      before = await getBountyCount();
       setProgress("Waiting for your signature in Adena…");
       const message = buildCreateBountyCall(address, {
         title: t,
@@ -134,7 +138,21 @@ export default function CreateBountyPage() {
       notifyChainChanged();
       router.push(`/bounties/${after}`);
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      // The wallet can report a rejection for a transaction that actually
+      // landed — verify against the chain before showing an error. If the
+      // bounty count moved, the bounty was created: go to it instead of
+      // reporting a failure for a bounty that exists.
+      const landed = await actionLanded(
+        () => getBountyCount(),
+        (count) => count > before,
+      );
+      if (landed) {
+        const after = await getBountyCount().catch(() => before);
+        notifyChainChanged();
+        router.push(`/bounties/${after}`);
+      } else {
+        setError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setBusy(false);
       setProgress(null);

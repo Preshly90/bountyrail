@@ -1065,3 +1065,28 @@ export async function pollUntil<T>(
   }
   return last;
 }
+
+/**
+ * Verify whether an action actually landed after the wallet reported a
+ * failure. Adena can report TRANSACTION_REJECTED for a transaction that
+ * was broadcast and confirmed anyway (seen live 2026-12-06 on the
+ * review page: the wallet said "rejected" while the realm had already
+ * recorded the rejection, so the site showed a red error for a decision
+ * that had succeeded). A wallet failure is therefore not proof the
+ * action did not happen — poll briefly for the expected outcome and
+ * return true when the chain already shows it. Read errors count as
+ * "not landed" so a transient RPC failure never masquerades as a
+ * success; the caller then shows the wallet's error as before.
+ */
+export async function actionLanded<T>(
+  read: () => Promise<T>,
+  check: (value: T) => boolean,
+  { timeoutMs = 10_000, intervalMs = 2_000 }: { timeoutMs?: number; intervalMs?: number } = {},
+): Promise<boolean> {
+  try {
+    await pollUntil(read, check, { timeoutMs, intervalMs });
+    return true;
+  } catch {
+    return false;
+  }
+}

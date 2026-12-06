@@ -28,6 +28,7 @@ import {
   listDisputesForBounty,
   listSubmissionsForBounty,
   pollUntil,
+  actionLanded,
   type Bounty,
   type Dispute,
   type Settlement,
@@ -190,21 +191,21 @@ export default function BountyDetailPage({
       return setActionError("Deadline must be at least 1 hour in the future.");
     }
     setBusy(true);
+    // The deadline height is computed up front so the success
+    // continuation and the failure check below can both use it.
+    let deadlineHeight: number;
     try {
       await ensureNetwork();
       const info = await getChainInfo();
-      const deadlineHeight = deadlineHeightFromDate(deadlineDate, info.height, blockTime);
-      const result = await callRealm(
-        buildUpdateBountyCall(address, {
-          id,
-          title: t,
-          description,
-          skills: skillList.join(", "),
-          criteria,
-          deadlineHeight,
-        }),
-      );
-      setTxHash(result.hash);
+      deadlineHeight = deadlineHeightFromDate(deadlineDate, info.height, blockTime);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+      setBusy(false);
+      return;
+    }
+    // The success continuation, shared by the normal path and the
+    // wallet-false-negative path (see the catch below).
+    const confirmUpdate = async () => {
       // Optimistic update: the transaction is committed, so show the new
       // values immediately instead of waiting for the RPC read to catch
       // up; refreshAfter then replaces them with the confirmed state.
@@ -221,8 +222,29 @@ export default function BountyDetailPage({
           : prev,
       );
       await refreshAfter("Update", (b) => b.title === t && b.deadlineHeight === deadlineHeight);
+    };
+    try {
+      const result = await callRealm(
+        buildUpdateBountyCall(address, {
+          id,
+          title: t,
+          description,
+          skills: skillList.join(", "),
+          criteria,
+          deadlineHeight,
+        }),
+      );
+      setTxHash(result.hash);
+      await confirmUpdate();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      // The wallet can report a rejection for a transaction that actually
+      // landed — verify against the chain before showing an error.
+      const landed = await actionLanded(
+        () => getBounty(id),
+        (b) => b.title === t && b.deadlineHeight === deadlineHeight,
+      );
+      if (landed) await confirmUpdate();
+      else setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -241,12 +263,9 @@ export default function BountyDetailPage({
     setActionMsg(null);
     setTxHash(null);
     setBusy(true);
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildFundBountyCall(address, id, bounty.budgetUgnot),
-      );
-      setTxHash(result.hash);
+    // The success continuation, shared by the normal path and the
+    // wallet-false-negative path (see the catch below).
+    const confirmFund = async () => {
       // Optimistic update: the escrow is funded as soon as the wallet
       // approves — show it now, confirm from the chain after.
       setBounty((prev) =>
@@ -256,8 +275,23 @@ export default function BountyDetailPage({
         "Fund",
         (b) => b.status === "funded" && b.fundedUgnot === bounty.budgetUgnot,
       );
+    };
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildFundBountyCall(address, id, bounty.budgetUgnot),
+      );
+      setTxHash(result.hash);
+      await confirmFund();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      // The wallet can report a rejection for a transaction that actually
+      // landed — verify against the chain before showing an error.
+      const landed = await actionLanded(
+        () => getBounty(id),
+        (b) => b.status === "funded" && b.fundedUgnot === bounty.budgetUgnot,
+      );
+      if (landed) await confirmFund();
+      else setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -275,15 +309,27 @@ export default function BountyDetailPage({
     setActionMsg(null);
     setTxHash(null);
     setBusy(true);
+    // The success continuation, shared by the normal path and the
+    // wallet-false-negative path (see the catch below).
+    const confirmOpen = async () => {
+      // Optimistic update: show it open now; the confirming poll follows.
+      setBounty((prev) => (prev ? { ...prev, status: "open" } : prev));
+      await refreshAfter("Open", (b) => b.status === "open");
+    };
     try {
       await ensureNetwork();
       const result = await callRealm(buildOpenBountyCall(address, id));
       setTxHash(result.hash);
-      // Optimistic update: show it open now; the confirming poll follows.
-      setBounty((prev) => (prev ? { ...prev, status: "open" } : prev));
-      await refreshAfter("Open", (b) => b.status === "open");
+      await confirmOpen();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      // The wallet can report a rejection for a transaction that actually
+      // landed — verify against the chain before showing an error.
+      const landed = await actionLanded(
+        () => getBounty(id),
+        (b) => b.status === "open",
+      );
+      if (landed) await confirmOpen();
+      else setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -296,15 +342,27 @@ export default function BountyDetailPage({
     setActionMsg(null);
     setTxHash(null);
     setBusy(true);
+    // The success continuation, shared by the normal path and the
+    // wallet-false-negative path (see the catch below).
+    const confirmClose = async () => {
+      // Optimistic update: show it closed now; the confirming poll follows.
+      setBounty((prev) => (prev ? { ...prev, status: "closed" } : prev));
+      await refreshAfter("Close", (b) => b.status === "closed");
+    };
     try {
       await ensureNetwork();
       const result = await callRealm(buildCloseBountyCall(address, id));
       setTxHash(result.hash);
-      // Optimistic update: show it closed now; the confirming poll follows.
-      setBounty((prev) => (prev ? { ...prev, status: "closed" } : prev));
-      await refreshAfter("Close", (b) => b.status === "closed");
+      await confirmClose();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      // The wallet can report a rejection for a transaction that actually
+      // landed — verify against the chain before showing an error.
+      const landed = await actionLanded(
+        () => getBounty(id),
+        (b) => b.status === "closed",
+      );
+      if (landed) await confirmClose();
+      else setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusy(false);
     }
@@ -360,16 +418,9 @@ export default function BountyDetailPage({
     setSubmitError(null);
     setSubmitMsg(null);
     setSubmitBusy(true);
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildSubmitContributionCall(address, {
-          bountyId: id,
-          evidenceHash: hash,
-          evidenceRef: ref,
-        }),
-      );
-      setTxHash(result.hash);
+    // The success continuation, shared by the normal path and the
+    // wallet-false-negative path (see the catch below).
+    const confirmSubmit = async () => {
       setSubmitMsg("Submission sent — waiting for the realm to record it…");
       // Optimistic update: an open bounty moves to "submitted" as soon as
       // work is submitted — show that now; the poll below adds the new
@@ -401,8 +452,28 @@ export default function BountyDetailPage({
       }
       setEvidenceHash("");
       setEvidenceRef("");
+    };
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildSubmitContributionCall(address, {
+          bountyId: id,
+          evidenceHash: hash,
+          evidenceRef: ref,
+        }),
+      );
+      setTxHash(result.hash);
+      await confirmSubmit();
     } catch (err) {
-      setSubmitError(err instanceof Error ? err.message : String(err));
+      // The wallet can report a rejection for a transaction that actually
+      // landed — verify against the chain before showing an error.
+      const landed = await actionLanded(
+        () => listSubmissionsForBounty(id),
+        (subs) =>
+          subs.some((s) => s.developer === address && s.status === "pending"),
+      );
+      if (landed) await confirmSubmit();
+      else setSubmitError(err instanceof Error ? err.message : String(err));
     } finally {
       setSubmitBusy(false);
     }

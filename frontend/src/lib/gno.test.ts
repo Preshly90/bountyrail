@@ -31,6 +31,7 @@ import {
   parseSettlement,
   parseSubmission,
   pollUntil,
+  actionLanded,
   GnoQueryError,
   type Bounty,
   type DeveloperProfile,
@@ -779,4 +780,37 @@ test("pollUntil throws on timeout instead of returning stale data", async () => 
       err instanceof GnoQueryError &&
       /has not recorded the change yet/.test(err.message),
   );
+});
+
+test("actionLanded returns true when the expected state appears", async () => {
+  let calls = 0;
+  const landed = await actionLanded(
+    async () => {
+      calls += 1;
+      return calls;
+    },
+    (n) => n >= 2,
+    { timeoutMs: 5_000, intervalMs: 5 },
+  );
+  assert.equal(landed, true);
+  assert.equal(calls, 2);
+});
+
+test("actionLanded returns false when the expected state never appears", async () => {
+  const landed = await actionLanded(async () => "stale", () => false, {
+    timeoutMs: 30,
+    intervalMs: 5,
+  });
+  assert.equal(landed, false);
+});
+
+test("actionLanded returns false when the read itself fails", async () => {
+  const landed = await actionLanded(
+    async () => {
+      throw new Error("RPC down");
+    },
+    () => true,
+    { timeoutMs: 30, intervalMs: 5 },
+  );
+  assert.equal(landed, false);
 });

@@ -29,6 +29,7 @@ import {
   listDisputesForBounty,
   listSubmissionsForBounty,
   pollUntil,
+  actionLanded,
   type Bounty,
   type Dispute,
   type Settlement,
@@ -165,12 +166,9 @@ export default function ReviewPage({
     setActionMsg(null);
     setTxHash(null);
     setBusyId(submission.id);
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildApproveContributionCall(address, submission.id, reason),
-      );
-      setTxHash(result.hash);
+    // The success continuation, shared by the normal path and the
+    // wallet-false-negative path (see the catch below).
+    const confirmApprove = async () => {
       // Optimistic update: show the approval now; the confirming poll
       // replaces it with the on-chain record.
       setSubmissions((prev) =>
@@ -181,8 +179,27 @@ export default function ReviewPage({
       await refreshAfter("Approve", (subs) =>
         subs.some((s) => s.id === submission.id && s.status === "approved"),
       );
+    };
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildApproveContributionCall(address, submission.id, reason),
+      );
+      setTxHash(result.hash);
+      await confirmApprove();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      // Adena can report a rejection for a transaction that actually
+      // landed (seen live 2026-12-06: the wallet said "rejected" while
+      // the realm had already recorded the decision). Verify against the
+      // chain before showing an error — a landed change is a success,
+      // not a failure.
+      const landed = await actionLanded(
+        () => listSubmissionsForBounty(id),
+        (subs) =>
+          subs.some((s) => s.id === submission.id && s.status === "approved"),
+      );
+      if (landed) await confirmApprove();
+      else setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyId(null);
     }
@@ -201,12 +218,9 @@ export default function ReviewPage({
     setActionMsg(null);
     setTxHash(null);
     setBusyId(submission.id);
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildRejectContributionCall(address, submission.id, reason),
-      );
-      setTxHash(result.hash);
+    // The success continuation, shared by the normal path and the
+    // wallet-false-negative path (see the catch below).
+    const confirmReject = async () => {
       // Optimistic update: show the rejection now; the confirming poll
       // replaces it with the on-chain record.
       setSubmissions((prev) =>
@@ -217,8 +231,27 @@ export default function ReviewPage({
       await refreshAfter("Reject", (subs) =>
         subs.some((s) => s.id === submission.id && s.status === "rejected"),
       );
+    };
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildRejectContributionCall(address, submission.id, reason),
+      );
+      setTxHash(result.hash);
+      await confirmReject();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      // Adena can report a rejection for a transaction that actually
+      // landed (seen live 2026-12-06: the wallet said "rejected" while
+      // the realm had already recorded the rejection). Verify against the
+      // chain before showing an error — a landed change is a success,
+      // not a failure.
+      const landed = await actionLanded(
+        () => listSubmissionsForBounty(id),
+        (subs) =>
+          subs.some((s) => s.id === submission.id && s.status === "rejected"),
+      );
+      if (landed) await confirmReject();
+      else setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyId(null);
     }
@@ -237,12 +270,9 @@ export default function ReviewPage({
     setActionMsg(null);
     setTxHash(null);
     setBusyId(submission.id);
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildOpenDisputeCall(address, submission.id, reason),
-      );
-      setTxHash(result.hash);
+    // The success continuation, shared by the normal path and the
+    // wallet-false-negative path (see the catch below).
+    const confirmDispute = async () => {
       // Optimistic update: the submission and the bounty both move to
       // "disputed" as soon as the dispute is opened.
       setSubmissions((prev) =>
@@ -254,8 +284,24 @@ export default function ReviewPage({
       await refreshAfter("Dispute opened", (subs) =>
         subs.some((s) => s.id === submission.id && s.status === "disputed"),
       );
+    };
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildOpenDisputeCall(address, submission.id, reason),
+      );
+      setTxHash(result.hash);
+      await confirmDispute();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      // The wallet can report a rejection for a transaction that actually
+      // landed — verify against the chain before showing an error.
+      const landed = await actionLanded(
+        () => listSubmissionsForBounty(id),
+        (subs) =>
+          subs.some((s) => s.id === submission.id && s.status === "disputed"),
+      );
+      if (landed) await confirmDispute();
+      else setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyId(null);
     }
@@ -274,12 +320,9 @@ export default function ReviewPage({
     setActionMsg(null);
     setTxHash(null);
     setBusyId(dispute.submissionId);
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildResolveDisputeCall(address, dispute.id, overturn, reason),
-      );
-      setTxHash(result.hash);
+    // The success continuation, shared by the normal path and the
+    // wallet-false-negative path (see the catch below).
+    const confirmResolve = async () => {
       // Optimistic update: the dispute resolves and the submission lands
       // on its final status now; the confirming poll replaces them with
       // the on-chain record.
@@ -302,8 +345,25 @@ export default function ReviewPage({
             s.status === (overturn ? "approved" : "rejected"),
         ),
       );
+    };
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildResolveDisputeCall(address, dispute.id, overturn, reason),
+      );
+      setTxHash(result.hash);
+      await confirmResolve();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      // The wallet can report a rejection for a transaction that actually
+      // landed — verify against the chain before showing an error. A
+      // resolved dispute is no longer "open".
+      const landed = await actionLanded(
+        () => listDisputesForBounty(id),
+        (disps) =>
+          disps.some((d) => d.id === dispute.id && d.status !== "open"),
+      );
+      if (landed) await confirmResolve();
+      else setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyId(null);
     }
@@ -322,12 +382,9 @@ export default function ReviewPage({
     setActionMsg(null);
     setTxHash(null);
     setBusyId(submission.id);
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildReleaseRewardCall(address, submission.id),
-      );
-      setTxHash(result.hash);
+    // The success continuation, shared by the normal path and the
+    // wallet-false-negative path (see the catch below).
+    const confirmRelease = async () => {
       // Optimistic update: the escrow pays as soon as the wallet approves
       // — show the bounty as paid now; the confirming poll and the
       // settlement read below replace this with the on-chain record.
@@ -343,8 +400,24 @@ export default function ReviewPage({
           `Reward released: ${formatGnot(st.amountUgnot)} GNOT paid to ${shortAddress(st.recipient)} at block ${st.paidHeight}.`,
         );
       }
+    };
+    try {
+      await ensureNetwork();
+      const result = await callRealm(
+        buildReleaseRewardCall(address, submission.id),
+      );
+      setTxHash(result.hash);
+      await confirmRelease();
     } catch (err) {
-      setActionError(err instanceof Error ? err.message : String(err));
+      // The wallet can report a rejection for a transaction that actually
+      // landed — verify against the chain before showing an error. A
+      // release is confirmed by the settlement record it creates.
+      const landed = await actionLanded(
+        () => getSettlement(submission.id),
+        (st) => st !== null,
+      );
+      if (landed) await confirmRelease();
+      else setActionError(err instanceof Error ? err.message : String(err));
     } finally {
       setBusyId(null);
     }
