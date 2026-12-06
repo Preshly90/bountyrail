@@ -128,10 +128,41 @@ export interface WalletAccount {
  * an address when the site is connected. It is retried briefly because
  * on a slow phone the extension can record the approval a beat after
  * `addEstablish` resolves.
+ *
+ * A third quirk (seen live 2026-12-06): on the user's phone the
+ * establish popup's `AddEstablish` promise never resolves — the Connect
+ * button spins forever — even though Adena records the site as
+ * connected. The SDK's `connectWallet()` always opens that popup, so
+ * this function tries `getAccount()` FIRST: when the site is already
+ * connected, that returns the address with no popup at all and the
+ * hanging establish step is skipped entirely. The popup is only opened
+ * when the site is genuinely not connected yet.
  */
+
+/** One getAccount() attempt. Returns the account, or null when the site is not connected (or the wallet is locked). Never opens a popup. */
+async function tryGetAccount(s: AdenaSDK): Promise<WalletAccount | null> {
+  try {
+    const res = await s.getAccount();
+    if (res.status === "success" && res.data?.address) {
+      return { address: res.data.address, chainId: res.data.chainId };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 export async function connectWallet(): Promise<WalletAccount> {
   if (!isAdenaInstalled()) throw new AdenaNotInstalledError();
   const s = getSdk();
+
+  // Fast path: the site is often already connected in Adena — the
+  // extension records it even when an earlier popup never resolved on a
+  // slow phone. getAccount() proves it with no popup, so try that first.
+  const existing = await tryGetAccount(s);
+  if (existing) return existing;
+
+  // Not connected yet — open the establish popup via the SDK.
   await s.connectWallet();
   let res: Awaited<ReturnType<typeof s.getAccount>> | null = null;
   for (let attempt = 0; attempt < 3; attempt++) {
