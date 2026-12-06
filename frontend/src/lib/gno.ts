@@ -1050,7 +1050,16 @@ export async function pollUntil<T>(
   const deadline = Date.now() + timeoutMs;
   let last: T = await fn();
   while (!check(last)) {
-    if (Date.now() > deadline) return last;
+    if (Date.now() > deadline) {
+      // Do NOT return the stale value: callers used to display it as
+      // "confirmed on-chain", which is exactly why the site needed a
+      // manual refresh after every step. Throw so the caller can say the
+      // change is still confirming (and keep the optimistic UI) instead
+      // of presenting pre-transaction state as the new state.
+      throw new GnoQueryError(
+        "the realm has not recorded the change yet — it may still be confirming; the page will update when it lands",
+      );
+    }
     await new Promise((r) => setTimeout(r, intervalMs));
     last = await fn();
   }

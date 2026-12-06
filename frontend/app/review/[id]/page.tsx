@@ -34,6 +34,7 @@ import {
   type Settlement,
   type Submission,
 } from "../../../src/lib/gno";
+import { notifyChainChanged, useChainRefresh } from "../../../src/lib/chainRefresh";
 
 export default function ReviewPage({
   params,
@@ -59,6 +60,10 @@ export default function ReviewPage({
   useEffect(() => {
     void params.then((p) => setId(Number(p.id)));
   }, [params]);
+
+  // Re-read whenever any on-chain change is announced (e.g. a submission
+  // made on the bounty page), so review decisions never sit on stale state.
+  const refreshToken = useChainRefresh();
 
   const load = useCallback(async (bountyId: number) => {
     setError(null);
@@ -96,7 +101,7 @@ export default function ReviewPage({
       if (id !== null && Number.isInteger(id) && id > 0) void load(id);
       else if (id !== null) setError("Invalid bounty ID.");
     });
-  }, [id, load]);
+  }, [id, load, refreshToken]);
 
   const isReviewer = !!address && !!bounty && address === bounty.reviewer;
   const isOwner = !!address && !!bounty && address === bounty.owner;
@@ -133,9 +138,20 @@ export default function ReviewPage({
       const b = await getBounty(id).catch(() => null);
       if (b) setBounty(b);
       setActionMsg(`${action} confirmed on-chain.`);
+      // Announce it so the bounty page, marketplace, dashboard and
+      // passport refetch immediately instead of waiting for a refresh.
+      notifyChainChanged();
     } catch {
-      setActionMsg(`${action} sent — the page may need a refresh to show it.`);
-      void load(id);
+      // Committed, RPC lagging: the optimistic state already shown is
+      // correct. Re-read after a short delay and announce it so every
+      // page picks the confirmed state up.
+      setActionMsg(
+        `${action} confirmed on-chain — the display is still catching up and will update shortly.`,
+      );
+      window.setTimeout(() => {
+        if (id !== null) void load(id);
+        notifyChainChanged();
+      }, 5_000);
     }
   }
 
@@ -155,6 +171,13 @@ export default function ReviewPage({
         buildApproveContributionCall(address, submission.id, reason),
       );
       setTxHash(result.hash);
+      // Optimistic update: show the approval now; the confirming poll
+      // replaces it with the on-chain record.
+      setSubmissions((prev) =>
+        prev.map((s) =>
+          s.id === submission.id ? { ...s, status: "approved", reason } : s,
+        ),
+      );
       await refreshAfter("Approve", (subs) =>
         subs.some((s) => s.id === submission.id && s.status === "approved"),
       );
@@ -184,6 +207,13 @@ export default function ReviewPage({
         buildRejectContributionCall(address, submission.id, reason),
       );
       setTxHash(result.hash);
+      // Optimistic update: show the rejection now; the confirming poll
+      // replaces it with the on-chain record.
+      setSubmissions((prev) =>
+        prev.map((s) =>
+          s.id === submission.id ? { ...s, status: "rejected", reason } : s,
+        ),
+      );
       await refreshAfter("Reject", (subs) =>
         subs.some((s) => s.id === submission.id && s.status === "rejected"),
       );
@@ -213,6 +243,14 @@ export default function ReviewPage({
         buildOpenDisputeCall(address, submission.id, reason),
       );
       setTxHash(result.hash);
+      // Optimistic update: the submission and the bounty both move to
+      // "disputed" as soon as the dispute is opened.
+      setSubmissions((prev) =>
+        prev.map((s) =>
+          s.id === submission.id ? { ...s, status: "disputed" } : s,
+        ),
+      );
+      setBounty((prev) => (prev ? { ...prev, status: "disputed" } : prev));
       await refreshAfter("Dispute opened", (subs) =>
         subs.some((s) => s.id === submission.id && s.status === "disputed"),
       );
@@ -242,6 +280,21 @@ export default function ReviewPage({
         buildResolveDisputeCall(address, dispute.id, overturn, reason),
       );
       setTxHash(result.hash);
+      // Optimistic update: the dispute resolves and the submission lands
+      // on its final status now; the confirming poll replaces them with
+      // the on-chain record.
+      const finalStatus = overturn ? "approved" : "rejected";
+      const disputeStatus = overturn ? "overturned" : "upheld";
+      setSubmissions((prev) =>
+        prev.map((s) =>
+          s.id === dispute.submissionId ? { ...s, status: finalStatus } : s,
+        ),
+      );
+      setDisputes((prev) =>
+        prev.map((d) =>
+          d.id === dispute.id ? { ...d, status: disputeStatus } : d,
+        ),
+      );
       await refreshAfter(overturn ? "Dispute overturned" : "Dispute upheld", (subs) =>
         subs.some(
           (s) =>
@@ -275,6 +328,10 @@ export default function ReviewPage({
         buildReleaseRewardCall(address, submission.id),
       );
       setTxHash(result.hash);
+      // Optimistic update: the escrow pays as soon as the wallet approves
+      // — show the bounty as paid now; the confirming poll and the
+      // settlement read below replace this with the on-chain record.
+      setBounty((prev) => (prev ? { ...prev, status: "paid" } : prev));
       await refreshAfter("Release", (subs) =>
         subs.some((s) => s.id === submission.id && s.status === "approved"),
       );

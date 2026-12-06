@@ -10,6 +10,7 @@
 import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import type { ActivityEvent } from "../../src/lib/activity";
+import { useChainRefresh } from "../../src/lib/chainRefresh";
 
 const KIND_LABELS: Record<ActivityEvent["kind"], string> = {
   bounty_created: "Bounty created",
@@ -53,12 +54,16 @@ export default function ActivityPage() {
     }
   }, []);
 
+  // Re-read whenever any on-chain change is announced, so the activity
+  // feed gains the new event without a manual refresh.
+  const refreshToken = useChainRefresh();
+
   useEffect(() => {
     // Schedule the fetch as a microtask: the effect itself sets no state;
     // every update happens in the promise continuation, which the
     // react-hooks/set-state-in-effect rule permits.
     void Promise.resolve().then(() => void load());
-  }, [load]);
+  }, [load, refreshToken]);
 
   return (
     <div className="flex flex-col gap-6">

@@ -13,6 +13,7 @@ import {
   listBounties,
   type Bounty,
 } from "../src/lib/gno";
+import { useChainRefresh } from "../src/lib/chainRefresh";
 
 const STEPS = [
   {
@@ -43,6 +44,10 @@ export default function Home() {
   const [error, setError] = useState<string | null>(null);
   const [notDeployed, setNotDeployed] = useState(false);
 
+  // Re-read whenever any on-chain change is announced, so the featured
+  // bounties update without a manual refresh.
+  const refreshToken = useChainRefresh();
+
   useEffect(() => {
     let cancelled = false;
     // Schedule the fetch as a microtask: the effect itself sets no state;
@@ -67,7 +72,7 @@ export default function Home() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshToken]);
   return (
     <div className="flex flex-col gap-10">
       <section className="pt-6">

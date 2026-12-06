@@ -30,6 +30,7 @@ import {
   parseDispute,
   parseSettlement,
   parseSubmission,
+  pollUntil,
   GnoQueryError,
   type Bounty,
   type DeveloperProfile,
@@ -751,4 +752,31 @@ test("listDisputes rejects when a dispute read fails", async () => {
   } finally {
     restore();
   }
+});
+
+test("pollUntil resolves as soon as the check passes", async () => {
+  let calls = 0;
+  const value = await pollUntil(
+    async () => {
+      calls += 1;
+      return calls;
+    },
+    (n) => n >= 3,
+    { timeoutMs: 5_000, intervalMs: 5 },
+  );
+  assert.equal(value, 3);
+  assert.equal(calls, 3);
+});
+
+test("pollUntil throws on timeout instead of returning stale data", async () => {
+  await assert.rejects(
+    () =>
+      pollUntil(async () => "stale", () => false, {
+        timeoutMs: 30,
+        intervalMs: 5,
+      }),
+    (err: unknown) =>
+      err instanceof GnoQueryError &&
+      /has not recorded the change yet/.test(err.message),
+  );
 });

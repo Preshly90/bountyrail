@@ -18,12 +18,17 @@ import {
   type Bounty,
   type Settlement,
 } from "../../src/lib/gno";
+import { useChainRefresh } from "../../src/lib/chainRefresh";
 
 export default function EscrowPage() {
   const [bounties, setBounties] = useState<Bounty[] | null>(null);
   const [settlements, setSettlements] = useState<Settlement[] | null>(null);
   const [pendingUgnot, setPendingUgnot] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  // Re-read whenever any on-chain change is announced, so escrow totals
+  // move as soon as a bounty is funded or a reward is released.
+  const refreshToken = useChainRefresh();
 
   useEffect(() => {
     let cancelled = false;
@@ -55,7 +60,7 @@ export default function EscrowPage() {
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [refreshToken]);
 
   const fundedUgnot = bounties?.reduce((sum, b) => sum + b.fundedUgnot, 0);
   const releasedUgnot = settlements?.reduce((sum, s) => sum + s.amountUgnot, 0);

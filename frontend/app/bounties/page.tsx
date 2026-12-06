@@ -17,6 +17,7 @@ import {
   listBounties,
   type Bounty,
 } from "../../src/lib/gno";
+import { useChainRefresh } from "../../src/lib/chainRefresh";
 
 const STATUS_LABELS = [
   "all",
@@ -75,12 +76,16 @@ export default function BountiesPage() {
     }
   }, []);
 
+  // Re-read whenever any on-chain change is announced, so the list shows
+  // a newly created / funded / opened bounty without a manual refresh.
+  const refreshToken = useChainRefresh();
+
   useEffect(() => {
     // Schedule the fetch as a microtask: the effect itself sets no state;
     // every update happens in the promise continuation, which the
     // react-hooks/set-state-in-effect rule permits.
     void Promise.resolve().then(() => void load());
-  }, [load]);
+  }, [load, refreshToken]);
 
   const filtered = useMemo(() => {
     if (!bounties) return [];

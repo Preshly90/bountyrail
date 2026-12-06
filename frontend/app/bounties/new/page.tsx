@@ -23,6 +23,7 @@ import {
   gnotToUgnot,
   pollUntil,
 } from "../../../src/lib/gno";
+import { notifyChainChanged } from "../../../src/lib/chainRefresh";
 
 const REVIEWER_RE = /^g1[0-9a-z]{38}$/;
 
@@ -127,6 +128,10 @@ export default function CreateBountyPage() {
         );
         return;
       }
+      // The realm recorded it: announce it so the marketplace (and any
+      // other page) refetches immediately instead of showing the old list
+      // until a manual refresh.
+      notifyChainChanged();
       router.push(`/bounties/${after}`);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));

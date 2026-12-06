@@ -18,6 +18,7 @@ import {
   type Passport,
   type Submission,
 } from "../../src/lib/gno";
+import { useChainRefresh } from "../../src/lib/chainRefresh";
 
 export default function DashboardPage() {
   const { address, status: walletStatus, connect } = useWallet();
@@ -53,13 +54,17 @@ export default function DashboardPage() {
     }
   }, [address]);
 
+  // Re-read whenever any on-chain change is announced, so the dashboard
+  // shows a newly created / funded / paid bounty without a manual refresh.
+  const refreshToken = useChainRefresh();
+
   useEffect(() => {
     if (!address) return;
     // Schedule the fetch as a microtask: the effect itself sets no state;
     // every update happens in the promise continuation, which the
     // react-hooks/set-state-in-effect rule permits.
     void Promise.resolve().then(() => void load());
-  }, [address, load]);
+  }, [address, load, refreshToken]);
 
   const loading = !!address && !error && !notDeployed && passport === null;
   const pendingCount = mySubmissions?.filter(

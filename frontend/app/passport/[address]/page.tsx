@@ -19,6 +19,7 @@ import {
   isGnoAddress,
   type Passport,
 } from "../../../src/lib/gno";
+import { useChainRefresh } from "../../../src/lib/chainRefresh";
 
 export default function PassportPage({
   params,
@@ -38,6 +39,10 @@ export default function PassportPage({
   const [blockTime, setBlockTime] = useState(3.4);
 
   const validAddress = address !== null && isGnoAddress(address);
+
+  // Re-read whenever any on-chain change is announced, so a completed
+  // contribution lands in the Passport without a manual refresh.
+  const refreshToken = useChainRefresh();
 
   const load = useCallback(async () => {
     if (address === null) return;
@@ -71,7 +76,7 @@ export default function PassportPage({
     // every update happens in the promise continuation, which the
     // react-hooks/set-state-in-effect rule permits.
     void Promise.resolve().then(() => void load());
-  }, [validAddress, load]);
+  }, [validAddress, load, refreshToken]);
 
   const paidLabel = (paidHeight: number) => {
     if (chainHeight === null) return `block ${paidHeight}`;

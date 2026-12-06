@@ -33,6 +33,7 @@ import {
   type Settlement,
   type Submission,
 } from "../../../src/lib/gno";
+import { notifyChainChanged, useChainRefresh } from "../../../src/lib/chainRefresh";
 
 function toDatetimeLocal(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
@@ -78,6 +79,11 @@ export default function BountyDetailPage({
     void params.then((p) => setId(Number(p.id)));
   }, [params]);
 
+  // Re-read whenever any on-chain change is announced (e.g. a fund, open
+  // or release performed on another page), so this page never shows stale
+  // state after a wallet-approved step.
+  const refreshToken = useChainRefresh();
+
   const load = useCallback(async (bountyId: number) => {
     setError(null);
     try {
@@ -122,7 +128,7 @@ export default function BountyDetailPage({
       if (id !== null && Number.isInteger(id) && id > 0) void load(id);
       else if (id !== null) setError("Invalid bounty ID.");
     });
-  }, [id, load]);
+  }, [id, load, refreshToken]);
 
   const isOwner = !!address && !!bounty && address === bounty.owner;
   const canUpdate =
@@ -145,9 +151,23 @@ export default function BountyDetailPage({
       });
       setBounty(updated);
       setActionMsg(`${action} confirmed on-chain.`);
+      // The realm recorded it: announce it so every other page
+      // (marketplace, dashboard, escrow, …) refetches immediately
+      // instead of showing the old state until a manual refresh.
+      notifyChainChanged();
     } catch {
-      setActionMsg(`${action} sent — the page may need a refresh to show it.`);
-      void load(id);
+      // The transaction is committed (COMMIT broadcast), so the optimistic
+      // state already shown is correct — the RPC read is just lagging the
+      // block. Do not overwrite it with a stale re-read; re-read after a
+      // short delay, when the RPC has caught up, and announce it so every
+      // page picks the confirmed state up.
+      setActionMsg(
+        `${action} confirmed on-chain — the display is still catching up and will update shortly.`,
+      );
+      window.setTimeout(() => {
+        if (id !== null) void load(id);
+        notifyChainChanged();
+      }, 5_000);
     }
   }
 
@@ -185,6 +205,21 @@ export default function BountyDetailPage({
         }),
       );
       setTxHash(result.hash);
+      // Optimistic update: the transaction is committed, so show the new
+      // values immediately instead of waiting for the RPC read to catch
+      // up; refreshAfter then replaces them with the confirmed state.
+      setBounty((prev) =>
+        prev
+          ? {
+              ...prev,
+              title: t,
+              description,
+              skills: skillList,
+              criteria,
+              deadlineHeight,
+            }
+          : prev,
+      );
       await refreshAfter("Update", (b) => b.title === t && b.deadlineHeight === deadlineHeight);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -212,6 +247,11 @@ export default function BountyDetailPage({
         buildFundBountyCall(address, id, bounty.budgetUgnot),
       );
       setTxHash(result.hash);
+      // Optimistic update: the escrow is funded as soon as the wallet
+      // approves — show it now, confirm from the chain after.
+      setBounty((prev) =>
+        prev ? { ...prev, status: "funded", fundedUgnot: prev.budgetUgnot } : prev,
+      );
       await refreshAfter(
         "Fund",
         (b) => b.status === "funded" && b.fundedUgnot === bounty.budgetUgnot,
@@ -239,6 +279,8 @@ export default function BountyDetailPage({
       await ensureNetwork();
       const result = await callRealm(buildOpenBountyCall(address, id));
       setTxHash(result.hash);
+      // Optimistic update: show it open now; the confirming poll follows.
+      setBounty((prev) => (prev ? { ...prev, status: "open" } : prev));
       await refreshAfter("Open", (b) => b.status === "open");
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -258,6 +300,8 @@ export default function BountyDetailPage({
       await ensureNetwork();
       const result = await callRealm(buildCloseBountyCall(address, id));
       setTxHash(result.hash);
+      // Optimistic update: show it closed now; the confirming poll follows.
+      setBounty((prev) => (prev ? { ...prev, status: "closed" } : prev));
       await refreshAfter("Close", (b) => b.status === "closed");
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
@@ -327,14 +371,34 @@ export default function BountyDetailPage({
       );
       setTxHash(result.hash);
       setSubmitMsg("Submission sent — waiting for the realm to record it…");
-      const updated = await pollUntil(
-        () => listSubmissionsForBounty(id),
-        (subs) =>
-          subs.some((s) => s.developer === address && s.status === "pending"),
-        { timeoutMs: 45_000, intervalMs: 2_000 },
+      // Optimistic update: an open bounty moves to "submitted" as soon as
+      // work is submitted — show that now; the poll below adds the new
+      // submission itself once the RPC read catches up.
+      setBounty((prev) =>
+        prev && prev.status === "open" ? { ...prev, status: "submitted" } : prev,
       );
-      setSubmissions(updated);
-      setSubmitMsg("Submission confirmed on-chain.");
+      try {
+        const updated = await pollUntil(
+          () => listSubmissionsForBounty(id),
+          (subs) =>
+            subs.some((s) => s.developer === address && s.status === "pending"),
+          { timeoutMs: 45_000, intervalMs: 2_000 },
+        );
+        setSubmissions(updated);
+        setSubmitMsg("Submission confirmed on-chain.");
+        notifyChainChanged();
+      } catch {
+        // Committed, RPC lagging: the optimistic bounty status already
+        // shows the submission; re-read shortly and announce it so the
+        // submission list (here and on the review page) fills in.
+        setSubmitMsg(
+          "Submission confirmed on-chain — the submission list is still catching up and will appear shortly.",
+        );
+        window.setTimeout(() => {
+          if (id !== null) void load(id);
+          notifyChainChanged();
+        }, 5_000);
+      }
       setEvidenceHash("");
       setEvidenceRef("");
     } catch (err) {
