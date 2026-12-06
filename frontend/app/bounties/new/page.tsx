@@ -7,6 +7,7 @@
 import { useRouter } from "next/navigation";
 import { useEffect, useState } from "react";
 import PhaseNotice from "../../components/PhaseNotice";
+import { BountyPreview, HowItWorks } from "./CreateAside";
 import { useWallet } from "../../../src/components/WalletProvider";
 import { txRpcUrl } from "../../../src/lib/config";
 import {
@@ -158,7 +159,8 @@ export default function CreateBountyPage() {
         </div>
       )}
 
-      <form onSubmit={onSubmit} className="flex max-w-2xl flex-col gap-4">
+      <div className="grid gap-8 lg:grid-cols-[minmax(0,1fr)_360px]">
+        <form onSubmit={onSubmit} className="flex flex-col gap-4">
         <label className="flex flex-col gap-1 text-sm">
           <span className="font-medium text-zinc-200">Title</span>
           <input value={title} onChange={(e) => setTitle(e.target.value)} placeholder="e.g. Fix the realm README" className={inputCls} maxLength={200} />
@@ -236,7 +238,23 @@ export default function CreateBountyPage() {
           gnodev). The realm validates title, budget, deadline and reviewer
           again on-chain.
         </p>
-      </form>
+        </form>
+
+        <aside className="flex flex-col gap-6 lg:sticky lg:top-6 lg:self-start">
+          <BountyPreview
+            draft={{
+              title,
+              description,
+              skills,
+              budget,
+              deadline,
+              reviewer,
+              owner: address ?? null,
+            }}
+          />
+          <HowItWorks />
+        </aside>
+      </div>
 
       <PhaseNotice text="Creation writes to the realm. New bounties start as Draft — funding moves them to Funded and opens them for work. Submissions, review and disputes are all live." />
     </div>
