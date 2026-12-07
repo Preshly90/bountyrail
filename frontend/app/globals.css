@@ -1,8 +1,12 @@
 @import "tailwindcss";
 
+/* BountyRail is dark-only: the layout sets bg-zinc-950 / text-zinc-100
+   on <body>. These vars must match, because the unlayered `body` rule
+   below beats Tailwind's layered utilities — with the Next.js default
+   (#ffffff) here the page rendered white with near-white text. */
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --background: #09090b;
+  --foreground: #f4f4f5;
 }
 
 @theme inline {
@@ -10,13 +14,6 @@
   --color-foreground: var(--foreground);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
-}
-
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
 }
 
 body {
