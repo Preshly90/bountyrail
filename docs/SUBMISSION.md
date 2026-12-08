@@ -120,7 +120,7 @@ The frontend makes it usable; it cannot override it.
 | Public repo | https://github.com/Preshly90/bountyrail | ✅ Live (public, MIT), HEAD `e99c04e9` |
 | Live deployment (Onyx testnet) | `https://latest.testnets.gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2` | ✅ Live — redeployed 2026-12-05 ~23:59 WAT with the review fixes, tx `2nbz96bDZ5PXazwb9flr0hz9dPg+ek2QWLIp4MR4BHs=` (height 1,652,964, gas 116,242,966, `success:true`); GetBountyCount = 0 at deploy; 5 bounties / 4 settlements as of 2026-12-08 |
 | Frontend demo | `https://bountyrail-preshly90s-projects.vercel.app` | ✅ Live — commit `e99c04e9` (2026-12-08 blueprint upgrades), verified live 2026-12-08 |
-| Demo video | `https://youtu.be/<id>` | ⏳ Re-recording against the upgraded UI (2026-12-08); previous version 3m04s, new link once uploaded |
+| Demo video | `https://youtu.be/<id>` | ✅ Re-recorded 2026-12-08 (3m06.4s, 1920×1080) against the upgraded UI — file ready at `~/workspace/your_files/bountyrail-demo-video.mp4`; YouTube upload is the user's step, link once uploaded |
 | Realm source | `gno/r/bountyrail/` in the repo | ✅ Live |
 | Deployment runbook | `docs/DEPLOY_RUNBOOK.md` in the repo | ✅ Live |
 
@@ -159,7 +159,7 @@ The frontend makes it usable; it cannot override it.
 | Onyx testnet deployment | ✅ Live since 2026-12-05 (bountyrailv2) |
 | Full lifecycle on Onyx (create→fund→open→submit→approve→release) | ✅ Proven 2026-12-06; re-verified 2026-12-08 (bounties #4/#5, settlements #3/#4) |
 | Frontend demo on Vercel | ✅ Live — https://bountyrail-preshly90s-projects.vercel.app |
-| Demo video (required) | ⏳ Re-recording against the upgraded UI (2026-12-08) |
+| Demo video (required) | ✅ Re-recorded 2026-12-08 (3m06.4s) against the upgraded UI; YouTube upload is the user's step |
 | DoraHacks submission | ⏳ After video — user step |
 
 ## Figures used here (all verified, none invented)
