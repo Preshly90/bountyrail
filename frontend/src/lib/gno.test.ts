@@ -11,16 +11,21 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   buildPassport,
+  createLoadEpoch,
   dateFromDeadlineHeight,
   deadlineHeightFromDate,
   extractRealmError,
   formatGnot,
+  getDisputeBySubmission,
+  getSettlementOrNull,
   gnoIntValue,
   gnoObjectId,
   gnoStringValue,
   gnotToUgnot,
+  isDisputeNotFound,
   isGnoAddress,
   isSettlementNotFound,
+  isTransientReadError,
   listDisputes,
   listSettlements,
   listSubmissions,
@@ -32,7 +37,10 @@ import {
   parseSubmission,
   pollUntil,
   actionLanded,
+  readOptional,
+  withReadRetry,
   GnoQueryError,
+  RealmNotDeployedError,
   type Bounty,
   type DeveloperProfile,
   type Dispute,
@@ -753,6 +761,358 @@ test("listDisputes rejects when a dispute read fails", async () => {
   } finally {
     restore();
   }
+});
+
+// --- P0 RPC/Data Integrity (§5): typed outcomes, retries, stale guards ----
+// A recognized not-found is the realm's expected absence; anything else is
+// an outage and must propagate — never render as an empty list or a
+// missing record.
+
+const DISPUTE_NOT_FOUND_LOG =
+  'log:--= Error =--\nData: vm.panicError{value:"dispute not found", format:"dispute not found"}';
+
+test("isDisputeNotFound matches only the realm's missing-dispute error", () => {
+  assert.equal(
+    isDisputeNotFound(new GnoQueryError("dispute not found")),
+    true,
+  );
+  assert.equal(
+    isDisputeNotFound(new GnoQueryError("settlement not found")),
+    false,
+  );
+  assert.equal(
+    isDisputeNotFound(
+      new GnoQueryError("cannot reach the Gno RPC: mock network failure"),
+    ),
+    false,
+  );
+  assert.equal(isDisputeNotFound(new Error("dispute not found")), false);
+  assert.equal(isDisputeNotFound(null), false);
+});
+
+test("readOptional separates ok, recognized not-found, and unavailable", async () => {
+  assert.deepEqual(
+    await readOptional(async () => 42, isSettlementNotFound),
+    { status: "ok", value: 42 },
+  );
+  assert.deepEqual(
+    await readOptional(
+      async () => {
+        throw new GnoQueryError("settlement not found");
+      },
+      isSettlementNotFound,
+    ),
+    { status: "not-found" },
+  );
+  const outcome = await readOptional(
+    async () => {
+      throw new GnoQueryError("cannot reach the Gno RPC: down");
+    },
+    isSettlementNotFound,
+  );
+  assert.equal(outcome.status, "unavailable");
+  assert.ok(
+    outcome.status === "unavailable" &&
+      outcome.error instanceof GnoQueryError &&
+      /cannot reach/.test(outcome.error.message),
+  );
+});
+
+test("getDisputeBySubmission returns null for a recognized not-found, throws otherwise", async () => {
+  // The realm's "dispute not found" panic is the normal no-dispute case.
+  const restore = installMockRpc((decoded) => {
+    if (decoded.includes("GetDisputeBySubmission(9)"))
+      return { __errorLog: DISPUTE_NOT_FOUND_LOG };
+    throw new Error(`unexpected rpc call: ${decoded}`);
+  });
+  try {
+    assert.equal(
+      await getDisputeBySubmission(
+        9,
+        "https://rpc.test",
+        "gno.land/r/test/bountyrail",
+      ),
+      null,
+    );
+  } finally {
+    restore();
+  }
+
+  // A network failure is NOT "no dispute" — it rejects.
+  const restore2 = installMockRpc(() => "throw");
+  try {
+    await assert.rejects(() =>
+      getDisputeBySubmission(9, "https://rpc.test", "gno.land/r/test/bountyrail"),
+    );
+  } finally {
+    restore2();
+  }
+
+  // A different realm panic is NOT "no dispute" — it rejects, unretried.
+  const restore3 = installMockRpc(() => ({
+    __errorLog:
+      'log:--= Error =--\nData: vm.panicError{value:"caller is not the bounty owner", format:"caller is not the bounty owner"}',
+  }));
+  try {
+    await assert.rejects(
+      () =>
+        getDisputeBySubmission(
+          9,
+          "https://rpc.test",
+          "gno.land/r/test/bountyrail",
+        ),
+      /caller is not the bounty owner/,
+    );
+  } finally {
+    restore3();
+  }
+
+  // Success returns the dispute.
+  const restore4 = installMockRpc((decoded, path) => {
+    if (path.includes("qobject")) return qobjectFields("qobject-dispute1.json");
+    if (decoded.includes("GetDisputeBySubmission(2)"))
+      return refResult(
+        "test-dispute-object",
+        "gno.land/r/bountyrail/bountyrail.Dispute",
+      );
+    throw new Error(`unexpected rpc call: ${decoded}`);
+  });
+  try {
+    const d = await getDisputeBySubmission(
+      2,
+      "https://rpc.test",
+      "gno.land/r/test/bountyrail",
+    );
+    assert.equal(d?.id, 1);
+    assert.equal(d?.status, "upheld");
+  } finally {
+    restore4();
+  }
+});
+
+test("getSettlementOrNull returns null only for a recognized not-found", async () => {
+  // Approved but unpaid: the realm's "settlement not found" panic → null.
+  const restore = installMockRpc((decoded) => {
+    if (decoded.includes("GetSettlement(7)"))
+      return { __errorLog: SETTLEMENT_NOT_FOUND_LOG };
+    throw new Error(`unexpected rpc call: ${decoded}`);
+  });
+  try {
+    assert.equal(
+      await getSettlementOrNull(7, "https://rpc.test", "gno.land/r/test/bountyrail"),
+      null,
+    );
+  } finally {
+    restore();
+  }
+
+  // A network failure is NOT "not paid yet" — it rejects.
+  const restore2 = installMockRpc(() => "throw");
+  try {
+    await assert.rejects(() =>
+      getSettlementOrNull(7, "https://rpc.test", "gno.land/r/test/bountyrail"),
+    );
+  } finally {
+    restore2();
+  }
+
+  // Success returns the settlement.
+  const restore3 = installMockRpc((decoded, path) => {
+    if (path.includes("qobject")) return qobjectFields("qobject-settlement1.json");
+    if (decoded.includes("GetSettlement(1)"))
+      return refResult(
+        "test-settlement-object",
+        "gno.land/r/bountyrail/bountyrail.Settlement",
+      );
+    throw new Error(`unexpected rpc call: ${decoded}`);
+  });
+  try {
+    const s = await getSettlementOrNull(
+      1,
+      "https://rpc.test",
+      "gno.land/r/test/bountyrail",
+    );
+    assert.equal(s?.id, 1);
+    assert.equal(s?.amountUgnot, 1_000_000);
+  } finally {
+    restore3();
+  }
+});
+
+test("isTransientReadError classifies transport failures only", () => {
+  assert.equal(
+    isTransientReadError(
+      new GnoQueryError("cannot reach the Gno RPC at https://x: fetch failed"),
+    ),
+    true,
+  );
+  assert.equal(
+    isTransientReadError(
+      new GnoQueryError("Gno RPC answered HTTP 500 for vm/qeval_json"),
+    ),
+    true,
+  );
+  assert.equal(
+    isTransientReadError(new GnoQueryError("Gno RPC error: timed out")),
+    true,
+  );
+  assert.equal(
+    isTransientReadError(new GnoQueryError("settlement not found")),
+    false,
+  );
+  assert.equal(
+    isTransientReadError(new GnoQueryError("dispute not found")),
+    false,
+  );
+  assert.equal(
+    isTransientReadError(new GnoQueryError("bounty not found")),
+    false,
+  );
+  assert.equal(
+    isTransientReadError(
+      new GnoQueryError("caller is not the bounty owner"),
+    ),
+    false,
+  );
+  assert.equal(
+    isTransientReadError(
+      new GnoQueryError("unexpected Bounty shape: 3 fields, expected 15"),
+    ),
+    false,
+  );
+  assert.equal(
+    isTransientReadError(new RealmNotDeployedError("gno.land/r/x")),
+    false,
+  );
+  assert.equal(isTransientReadError(new Error("boom")), false);
+  assert.equal(isTransientReadError(null), false);
+});
+
+test("withReadRetry retries a transient failure then succeeds", async () => {
+  let calls = 0;
+  const value = await withReadRetry(
+    async () => {
+      calls += 1;
+      if (calls < 3)
+        throw new GnoQueryError("cannot reach the Gno RPC: mock network failure");
+      return "ok";
+    },
+    { sleep: async () => {} },
+  );
+  assert.equal(value, "ok");
+  assert.equal(calls, 3);
+});
+
+test("withReadRetry never retries a realm panic or a parse error", async () => {
+  let calls = 0;
+  await assert.rejects(
+    () =>
+      withReadRetry(
+        async () => {
+          calls += 1;
+          throw new GnoQueryError("settlement not found");
+        },
+        { sleep: async () => {} },
+      ),
+    /settlement not found/,
+  );
+  assert.equal(calls, 1);
+
+  calls = 0;
+  await assert.rejects(
+    () =>
+      withReadRetry(
+        async () => {
+          calls += 1;
+          throw new GnoQueryError("unexpected Bounty shape: 3 fields, expected 15");
+        },
+        { sleep: async () => {} },
+      ),
+    /unexpected Bounty shape/,
+  );
+  assert.equal(calls, 1);
+});
+
+test("withReadRetry stops at maxAttempts", async () => {
+  let calls = 0;
+  await assert.rejects(
+    () =>
+      withReadRetry(
+        async () => {
+          calls += 1;
+          throw new GnoQueryError("cannot reach the Gno RPC: down");
+        },
+        { maxAttempts: 2, sleep: async () => {} },
+      ),
+    /cannot reach/,
+  );
+  assert.equal(calls, 2);
+});
+
+test("reads retry a transient RPC failure at the ABCI layer, then succeed", async () => {
+  let countCalls = 0;
+  const restore = installMockRpc((decoded, path) => {
+    if (path.includes("qobject")) return qobjectFields("qobject-submission1.json");
+    if (decoded.includes("GetSubmissionCount()")) {
+      countCalls += 1;
+      if (countCalls === 1) return "throw";
+      return countResult(1);
+    }
+    if (decoded.includes("GetSubmission(1)"))
+      return refResult(
+        "test-submission-object",
+        "gno.land/r/bountyrail/bountyrail.Submission",
+      );
+    throw new Error(`unexpected rpc call: ${decoded}`);
+  });
+  try {
+    const list = await listSubmissions(
+      "https://rpc.test",
+      "gno.land/r/test/bountyrail",
+    );
+    assert.equal(list.length, 1);
+    assert.equal(list[0].id, 1);
+    assert.equal(countCalls, 2);
+  } finally {
+    restore();
+  }
+});
+
+test("listSubmissions rejects when a submission read panics unexpectedly", async () => {
+  const restore = installMockRpc((decoded, path) => {
+    if (path.includes("qobject")) return qobjectFields("qobject-submission1.json");
+    if (decoded.includes("GetSubmissionCount()")) return countResult(2);
+    if (decoded.includes("GetSubmission(1)"))
+      return refResult(
+        "test-submission-object",
+        "gno.land/r/bountyrail/bountyrail.Submission",
+      );
+    if (decoded.includes("GetSubmission(2)"))
+      return {
+        __errorLog:
+          'log:--= Error =--\nData: vm.panicError{value:"submission not found", format:"submission not found"}',
+      };
+    throw new Error(`unexpected rpc call: ${decoded}`);
+  });
+  try {
+    await assert.rejects(
+      () => listSubmissions("https://rpc.test", "gno.land/r/test/bountyrail"),
+      /submission not found/,
+    );
+  } finally {
+    restore();
+  }
+});
+
+test("createLoadEpoch invalidates earlier loads", () => {
+  const guard = createLoadEpoch();
+  const first = guard.next();
+  assert.equal(guard.isCurrent(first), true);
+  const second = guard.next();
+  assert.equal(guard.isCurrent(first), false);
+  assert.equal(guard.isCurrent(second), true);
+  // An epoch that was never issued is never current.
+  assert.equal(guard.isCurrent(999), false);
 });
 
 test("pollUntil resolves as soon as the check passes", async () => {

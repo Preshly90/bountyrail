@@ -9,6 +9,12 @@ import Link from "next/link";
 import { useCallback, useEffect, useState } from "react";
 import { useWallet } from "../../src/components/WalletProvider";
 import {
+  EmptyState,
+  ErrorState,
+  MetricCard,
+  SkeletonCard,
+} from "../../src/components/SharedUi";
+import {
   RealmNotDeployedError,
   formatGnot,
   getPassport,
@@ -19,14 +25,31 @@ import {
   type Submission,
 } from "../../src/lib/gno";
 import { useChainRefresh } from "../../src/lib/chainRefresh";
+import {
+  DISCONNECT_NOTE,
+  describeWalletState,
+} from "../../src/lib/walletSession";
 
 export default function DashboardPage() {
-  const { address, status: walletStatus, connect } = useWallet();
+  const {
+    address,
+    chainId: walletChainId,
+    status: walletStatus,
+    connect,
+    switchNetwork,
+    retryConnectionCheck,
+  } = useWallet();
   const [passport, setPassport] = useState<Passport | null>(null);
   const [mySubmissions, setMySubmissions] = useState<Submission[] | null>(
     null,
   );
   const [myBounties, setMyBounties] = useState<Bounty[] | null>(null);
+  // Marketplace-wide figures, computed from the same realm read — never
+  // invented: open bounties and the GNOT actually held in escrow.
+  const [openCount, setOpenCount] = useState<number | null>(null);
+  const [fundedUgnot, setFundedUgnot] = useState<number | null>(null);
+  // Pending submissions on bounties this wallet reviews.
+  const [awaitingReview, setAwaitingReview] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [notDeployed, setNotDeployed] = useState(false);
 
@@ -44,6 +67,18 @@ export default function DashboardPage() {
       setMySubmissions(subs.filter((s) => s.developer === address));
       setMyBounties(
         bs.filter((b) => b.owner === address || b.reviewer === address),
+      );
+      setOpenCount(bs.filter((b) => b.status === "open").length);
+      setFundedUgnot(
+        bs.reduce((sum, b) => sum + (b.fundedUgnot > 0 ? b.fundedUgnot : 0), 0),
+      );
+      const reviewIds = new Set(
+        bs.filter((b) => b.reviewer === address).map((b) => b.id),
+      );
+      setAwaitingReview(
+        subs.filter(
+          (s) => reviewIds.has(s.bountyId) && s.status === "pending",
+        ).length,
       );
     } catch (err) {
       if (err instanceof RealmNotDeployedError) {
@@ -71,6 +106,27 @@ export default function DashboardPage() {
     (s) => s.status === "pending",
   ).length;
 
+  // The wallet panel shows the current session state's own copy and
+  // recovery action — a wrong network offers a switch, a timeout offers
+  // a no-popup recheck, a missing extension offers the install link.
+  const walletCopy =
+    walletStatus === "connected"
+      ? null
+      : describeWalletState({
+          status: walletStatus,
+          address,
+          chainId: walletChainId,
+          error: null,
+          canSign: false,
+          lastVerifiedAt: null,
+        });
+  const walletAction = () => {
+    if (walletStatus === "wrong-network") void switchNetwork();
+    else if (walletStatus === "timed-out" || walletStatus === "locked")
+      void retryConnectionCheck();
+    else void connect();
+  };
+
   return (
     <div className="flex flex-col gap-6">
       <div>
@@ -82,27 +138,46 @@ export default function DashboardPage() {
       </div>
 
       {walletStatus !== "connected" || !address ? (
-        <div className="rounded-xl border border-dashed border-zinc-700 p-8 text-center">
-          <p className="text-sm text-zinc-400">
-            Connect your Adena wallet to see your real contributions here —
-            your Passport stats, submissions and the bounties you own or
-            review. Nothing is shown until then.
-          </p>
-          <button
-            onClick={connect}
-            disabled={walletStatus === "connecting"}
-            className="mt-4 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
-          >
-            {walletStatus === "connecting" ? "Connecting…" : "Connect Adena"}
-          </button>
-        </div>
+        <EmptyState
+          action={
+            walletStatus === "unavailable" ? (
+              <a
+                href="https://adena.app/"
+                target="_blank"
+                rel="noreferrer"
+                className="inline-block min-h-11 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-medium text-emerald-950 hover:bg-emerald-400"
+              >
+                Get Adena
+              </a>
+            ) : (
+              <button
+                onClick={walletAction}
+                disabled={walletStatus === "connecting"}
+                className="min-h-11 rounded-lg bg-emerald-500 px-4 py-2 text-sm font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
+              >
+                {walletStatus === "connecting"
+                  ? "Connecting…"
+                  : (walletCopy?.actionLabel ?? "Connect Adena")}
+              </button>
+            )
+          }
+        >
+          {walletCopy ? (
+            <>
+              <span className="font-medium text-zinc-200">
+                {walletCopy.title}.
+              </span>{" "}
+              {walletCopy.body}
+            </>
+          ) : (
+            "Connect your Adena wallet to see your real contributions here — your Passport stats, submissions and the bounties you own or review. Nothing is shown until then."
+          )}
+        </EmptyState>
       ) : error ? (
-        <div className="rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-3 text-sm text-red-200">
-          Could not load your dashboard: {error}{" "}
-          <button onClick={() => void load()} className="underline">
-            Retry
-          </button>
-        </div>
+        <ErrorState
+          message={`Could not load your dashboard: ${error}`}
+          onRetry={() => void load()}
+        />
       ) : notDeployed ? (
         <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
           The BountyRail realm is not deployed on the connected chain yet, so
@@ -110,36 +185,46 @@ export default function DashboardPage() {
         </div>
       ) : (
         <>
-          <div className="grid gap-4 sm:grid-cols-4">
-            {[
-              [
-                "Completed tasks",
-                passport === null ? "…" : String(passport.profile.completed),
-              ],
-              [
-                "Total earned",
-                passport === null
-                  ? "…"
-                  : `${formatGnot(passport.profile.totalEarnedUgnot)} GNOT`,
-              ],
-              [
-                "My submissions",
-                mySubmissions === null ? "…" : String(mySubmissions.length),
-              ],
-              [
-                "Pending approvals",
-                pendingCount === undefined ? "…" : String(pendingCount),
-              ],
-            ].map(([label, value]) => (
-              <div
-                key={label}
-                className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5"
-              >
-                <p className="text-sm text-zinc-400">{label}</p>
-                <p className="mt-1 text-2xl font-bold">{value}</p>
-              </div>
-            ))}
-          </div>
+          {loading ? (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              {[0, 1, 2, 3].map((i) => (
+                <SkeletonCard key={i} />
+              ))}
+            </div>
+          ) : (
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <MetricCard
+                label="Open bounties"
+                value={openCount === null ? "…" : String(openCount)}
+                sub="In the marketplace right now"
+              />
+              <MetricCard
+                label="Funded value"
+                value={
+                  fundedUgnot === null
+                    ? "…"
+                    : `${formatGnot(fundedUgnot)} GNOT`
+                }
+                sub="Held in realm escrow across funded bounties"
+              />
+              <MetricCard
+                label="Awaiting your review"
+                value={awaitingReview === null ? "…" : String(awaitingReview)}
+                sub="Pending submissions on bounties you review"
+              />
+              <MetricCard
+                label="Completed tasks"
+                value={
+                  passport === null ? "…" : String(passport.profile.completed)
+                }
+                sub={
+                  passport === null
+                    ? undefined
+                    : `${formatGnot(passport.profile.totalEarnedUgnot)} GNOT earned · ${passport.profile.submissions} submissions`
+                }
+              />
+            </div>
+          )}
 
           <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
             <h2 className="font-semibold">My submissions</h2>
@@ -148,13 +233,19 @@ export default function DashboardPage() {
                 Loading…
               </p>
             ) : mySubmissions && mySubmissions.length === 0 ? (
-              <p className="mt-2 text-sm text-zinc-400">
-                No submissions yet. Pick a bounty in the{" "}
-                <Link href="/bounties" className="text-emerald-400 underline">
-                  marketplace
-                </Link>{" "}
-                and submit your work.
-              </p>
+              <EmptyState
+                action={
+                  <Link
+                    href="/bounties"
+                    className="text-emerald-400 underline"
+                  >
+                    Browse the marketplace
+                  </Link>
+                }
+              >
+                No submissions yet. Pick a bounty in the marketplace and
+                submit your work.
+              </EmptyState>
             ) : (
               <ul className="mt-3 flex flex-col gap-2">
                 {mySubmissions?.map((s) => (
@@ -171,10 +262,20 @@ export default function DashboardPage() {
                         bounty #{s.bountyId}
                       </Link>
                     </span>
-                    <span className="text-zinc-400">{s.status}</span>
+                    <span className="text-zinc-400">
+                      {s.status}
+                      {s.status === "pending" ? " · awaiting review" : ""}
+                    </span>
                   </li>
                 ))}
               </ul>
+            )}
+            {pendingCount !== undefined && (pendingCount ?? 0) > 0 && (
+              <p className="mt-3 text-sm text-zinc-400">
+                {pendingCount} of your submission
+                {pendingCount === 1 ? " is" : "s are"} pending a reviewer
+                decision.
+              </p>
             )}
           </div>
 
@@ -185,16 +286,18 @@ export default function DashboardPage() {
                 Loading…
               </p>
             ) : myBounties && myBounties.length === 0 ? (
-              <p className="mt-2 text-sm text-zinc-400">
-                No bounties yet.{" "}
-                <Link
-                  href="/bounties/new"
-                  className="text-emerald-400 underline"
-                >
-                  Create one
-                </Link>{" "}
-                to fund work.
-              </p>
+              <EmptyState
+                action={
+                  <Link
+                    href="/bounties/new"
+                    className="text-emerald-400 underline"
+                  >
+                    Create one
+                  </Link>
+                }
+              >
+                No bounties yet. Create one to fund work.
+              </EmptyState>
             ) : (
               <ul className="mt-3 flex flex-col gap-2">
                 {myBounties?.map((b) => (
@@ -204,7 +307,7 @@ export default function DashboardPage() {
                   >
                     <Link
                       href={`/bounties/${b.id}`}
-                      className="text-emerald-400 underline"
+                      className="min-w-0 break-words text-emerald-400 underline"
                     >
                       #{b.id} {b.title}
                     </Link>
@@ -228,6 +331,7 @@ export default function DashboardPage() {
             </Link>
             .
           </p>
+          <p className="text-xs text-zinc-500">{DISCONNECT_NOTE}</p>
         </>
       )}
     </div>

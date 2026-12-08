@@ -6,8 +6,11 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import PhaseNotice from "../../components/PhaseNotice";
+import { LifecycleTimeline } from "../../../src/components/LifecycleTimeline";
+import { TxStatusStepper } from "../../../src/components/TxStatusStepper";
+import { TxSummary } from "../../../src/components/TxSummary";
 import { shortAddress, useWallet } from "../../../src/components/WalletProvider";
 import { REALM_PATH, realmWebUrl, txRpcUrl } from "../../../src/lib/config";
 import {
@@ -16,16 +19,15 @@ import {
   buildRejectContributionCall,
   buildReleaseRewardCall,
   buildResolveDisputeCall,
-  callRealm,
-  ensureNetwork,
 } from "../../../src/lib/adena";
 import {
+  createLoadEpoch,
   dateFromDeadlineHeight,
   estimateBlockTimeSeconds,
   formatGnot,
   getBounty,
   getChainInfo,
-  getSettlement,
+  getSettlementOrNull,
   listDisputesForBounty,
   listSubmissionsForBounty,
   pollUntil,
@@ -36,6 +38,22 @@ import {
   type Submission,
 } from "../../../src/lib/gno";
 import { notifyChainChanged, useChainRefresh } from "../../../src/lib/chainRefresh";
+import { buildTxSummary, useRealmCall } from "../../../src/lib/useRealmCall";
+
+/** Readable message for a failed section read. */
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Per-section read failures. A section that failed to load is recorded
+ * here — it is never rendered as empty. Absent means it loaded fine.
+ */
+interface SectionErrors {
+  submissions?: string;
+  disputes?: string;
+  settlements?: string;
+}
 
 export default function ReviewPage({
   params,
@@ -49,6 +67,13 @@ export default function ReviewPage({
   const [disputes, setDisputes] = useState<Dispute[]>([]);
   const [settlements, setSettlements] = useState<Map<number, Settlement>>(new Map());
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  // Sections that failed to load on the latest read — rendered as errors,
+  // never as empty.
+  const [sectionErrors, setSectionErrors] = useState<SectionErrors>({});
+  // A background refresh that failed while a bounty was already on
+  // screen: the last good state stays, with this banner on top.
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [chainHeight, setChainHeight] = useState<number | null>(null);
   const [blockTime, setBlockTime] = useState(3.4);
   const [reasons, setReasons] = useState<Record<number, string>>({});
@@ -56,7 +81,17 @@ export default function ReviewPage({
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
+  // Which submission the in-flight transaction belongs to (drives the
+  // per-card "Working…" label together with the hook's pending flag).
   const [busyId, setBusyId] = useState<number | null>(null);
+  // Shared transaction UX (blueprint §4) for every write on this page
+  // (approve / reject / dispute / resolve / release): preflight
+  // summary, the five tx states, duplicate-submission guard, never a
+  // blind resubmit. One instance for the page — its summary and
+  // stepper render with the page-level action feedback below.
+  const reviewTx = useRealmCall();
+  const reviewTxPending =
+    reviewTx.state.pending || reviewTx.state.phase === "preflight";
 
   useEffect(() => {
     void params.then((p) => setId(Number(p.id)));
@@ -66,31 +101,99 @@ export default function ReviewPage({
   // made on the bounty page), so review decisions never sit on stale state.
   const refreshToken = useChainRefresh();
 
-  const load = useCallback(async (bountyId: number) => {
+  // Stale-response guard: every load takes an epoch, and only the latest
+  // load may write state — a slow read that lands after a navigation or
+  // a refresh must not overwrite the newer load's data.
+  const loadEpochRef = useRef(createLoadEpoch());
+  // The last bounty successfully read, so a background refresh that fails
+  // can keep showing it instead of wiping the page to an error screen.
+  const bountyRef = useRef<Bounty | null>(null);
+
+  /**
+   * Load the bounty and its sections. Returns true only when the bounty
+   * read itself succeeded — callers that announce the change to other
+   * pages (notifyChainChanged) must wait for that confirmation. Section
+   * failures do not fail the load: each section records its own error
+   * and the rest still render.
+   */
+  const load = useCallback(async (bountyId: number): Promise<boolean> => {
+    const epoch = loadEpochRef.current.next();
+    const isCurrent = () => loadEpochRef.current.isCurrent(epoch);
+    setLoading(true);
     setError(null);
+    setRefreshError(null);
+    setSectionErrors({});
     try {
       const [b, info, bt] = await Promise.all([
         getBounty(bountyId),
         getChainInfo().catch(() => null),
         estimateBlockTimeSeconds(),
       ]);
+      if (!isCurrent()) return false;
       setBounty(b);
+      bountyRef.current = b;
       setBlockTime(bt);
       if (info) setChainHeight(info.height);
-      const subs = await listSubmissionsForBounty(bountyId).catch(() => []);
-      setSubmissions(subs);
-      const disps = await listDisputesForBounty(bountyId).catch(() => []);
-      setDisputes(disps);
+      // Submissions and disputes load independently: a failure in one
+      // must not hide the other, and must never render as "none".
+      const [subsResult, dispsResult] = await Promise.allSettled([
+        listSubmissionsForBounty(bountyId),
+        listDisputesForBounty(bountyId),
+      ]);
+      if (!isCurrent()) return false;
+      const nextErrors: SectionErrors = {};
+      let subs: Submission[] = [];
+      if (subsResult.status === "fulfilled") {
+        subs = subsResult.value;
+        setSubmissions(subs);
+      } else {
+        nextErrors.submissions = errorMessage(subsResult.reason);
+      }
+      if (dispsResult.status === "fulfilled") {
+        setDisputes(dispsResult.value);
+      } else {
+        nextErrors.disputes = errorMessage(dispsResult.reason);
+      }
+      // Settlements for approved submissions. A missing settlement is the
+      // normal approved-but-unpaid case (getSettlementOrNull returns null
+      // for it); only a real read failure is recorded as an error.
       const settled = new Map<number, Settlement>();
-      for (const s of subs) {
-        if (s.status === "approved") {
-          const st = await getSettlement(s.id).catch(() => null);
-          if (st) settled.set(s.id, st);
+      const approved = subs.filter((s) => s.status === "approved");
+      if (approved.length > 0) {
+        const stResults = await Promise.allSettled(
+          approved.map(async (s) => {
+            const st = await getSettlementOrNull(s.id);
+            return st ? { id: s.id, settlement: st } : null;
+          }),
+        );
+        if (!isCurrent()) return false;
+        for (const r of stResults) {
+          if (r.status === "fulfilled") {
+            if (r.value) settled.set(r.value.id, r.value.settlement);
+          } else {
+            nextErrors.settlements = errorMessage(r.reason);
+          }
         }
       }
+      if (!isCurrent()) return false;
       setSettlements(settled);
+      setSectionErrors(nextErrors);
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!isCurrent()) return false;
+      const message = errorMessage(err);
+      // A background refresh failing must not wipe the bounty already on
+      // screen — keep the last good state and say the refresh failed.
+      // (The id check matters after navigation: a failed load for a new
+      // bounty must not keep showing the previous bounty as current.)
+      if (bountyRef.current && bountyRef.current.id === bountyId) {
+        setRefreshError(message);
+      } else {
+        setError(message);
+      }
+      return false;
+    } finally {
+      if (isCurrent()) setLoading(false);
     }
   }, []);
 
@@ -103,6 +206,10 @@ export default function ReviewPage({
       else if (id !== null) setError("Invalid bounty ID.");
     });
   }, [id, load, refreshToken]);
+
+  function retryLoad() {
+    if (id !== null && Number.isInteger(id) && id > 0) void load(id);
+  }
 
   const isReviewer = !!address && !!bounty && address === bounty.reviewer;
   const isOwner = !!address && !!bounty && address === bounty.owner;
@@ -125,33 +232,27 @@ export default function ReviewPage({
         intervalMs: 2_000,
       });
       setSubmissions(updated);
-      const disps = await listDisputesForBounty(id).catch(() => []);
-      setDisputes(disps);
-      // Refresh settlements too: a release may have landed.
-      const settled = new Map<number, Settlement>();
-      for (const s of updated) {
-        if (s.status === "approved") {
-          const st = await getSettlement(s.id).catch(() => null);
-          if (st) settled.set(s.id, st);
-        }
-      }
-      setSettlements(settled);
-      const b = await getBounty(id).catch(() => null);
-      if (b) setBounty(b);
       setActionMsg(`${action} confirmed on-chain.`);
-      // Announce it so the bounty page, marketplace, dashboard and
-      // passport refetch immediately instead of waiting for a refresh.
-      notifyChainChanged();
+      // Re-read everything (bounty, disputes, settlements) with the same
+      // error discipline as the initial load, then announce it so the
+      // bounty page, marketplace, dashboard and passport refetch
+      // immediately — but only once that re-read has confirmed the new
+      // state, never right after broadcast.
+      const ok = await load(id);
+      if (ok) notifyChainChanged();
     } catch {
       // Committed, RPC lagging: the optimistic state already shown is
-      // correct. Re-read after a short delay and announce it so every
-      // page picks the confirmed state up.
+      // correct. Re-read after a short delay and announce it only once
+      // that re-read has confirmed the new state, so every page picks the
+      // confirmed state up.
       setActionMsg(
         `${action} confirmed on-chain — the display is still catching up and will update shortly.`,
       );
       window.setTimeout(() => {
-        if (id !== null) void load(id);
-        notifyChainChanged();
+        if (id === null) return;
+        void load(id).then((ok) => {
+          if (ok) notifyChainChanged();
+        });
       }, 5_000);
     }
   }
@@ -167,7 +268,8 @@ export default function ReviewPage({
     setTxHash(null);
     setBusyId(submission.id);
     // The success continuation, shared by the normal path and the
-    // wallet-false-negative path (see the catch below).
+    // wallet-false-negative path (the hook runs it only once the
+    // verifying read has proved the approval landed).
     const confirmApprove = async () => {
       // Optimistic update: show the approval now; the confirming poll
       // replaces it with the on-chain record.
@@ -180,29 +282,31 @@ export default function ReviewPage({
         subs.some((s) => s.id === submission.id && s.status === "approved"),
       );
     };
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildApproveContributionCall(address, submission.id, reason),
-      );
-      setTxHash(result.hash);
-      await confirmApprove();
-    } catch (err) {
-      // Adena can report a rejection for a transaction that actually
-      // landed (seen live 2026-12-06: the wallet said "rejected" while
-      // the realm had already recorded the decision). Verify against the
-      // chain before showing an error — a landed change is a success,
-      // not a failure.
-      const landed = await actionLanded(
-        () => listSubmissionsForBounty(id),
-        (subs) =>
-          subs.some((s) => s.id === submission.id && s.status === "approved"),
-      );
-      if (landed) await confirmApprove();
-      else setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyId(null);
-    }
+    // Preflight: the user confirms the decision before signing.
+    reviewTx.begin(
+      buildTxSummary({
+        action: `Approve submission #${submission.id}`,
+        functionName: "ApproveContribution",
+        recipient: submission.developer,
+        irreversibilityNote:
+          "Approval is recorded on-chain with your reason. Approval alone never pays — the reward is released separately, exactly once.",
+      }),
+      {
+        buildMessage: (caller) =>
+          buildApproveContributionCall(caller, submission.id, reason),
+        verifyLanded: () =>
+          actionLanded(
+            () => listSubmissionsForBounty(id),
+            (subs) =>
+              subs.some((s) => s.id === submission.id && s.status === "approved"),
+            { timeoutMs: 45_000, intervalMs: 2_000 },
+          ),
+        onBroadcast: (hash) => setTxHash(hash),
+        onConfirmed: confirmApprove,
+        onFailed: (msg) => setActionError(msg),
+        onUnknown: (msg) => setActionMsg(msg),
+      },
+    );
   }
 
   async function onReject(submission: Submission) {
@@ -219,7 +323,8 @@ export default function ReviewPage({
     setTxHash(null);
     setBusyId(submission.id);
     // The success continuation, shared by the normal path and the
-    // wallet-false-negative path (see the catch below).
+    // wallet-false-negative path (the hook runs it only once the
+    // verifying read has proved the rejection landed).
     const confirmReject = async () => {
       // Optimistic update: show the rejection now; the confirming poll
       // replaces it with the on-chain record.
@@ -232,29 +337,31 @@ export default function ReviewPage({
         subs.some((s) => s.id === submission.id && s.status === "rejected"),
       );
     };
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildRejectContributionCall(address, submission.id, reason),
-      );
-      setTxHash(result.hash);
-      await confirmReject();
-    } catch (err) {
-      // Adena can report a rejection for a transaction that actually
-      // landed (seen live 2026-12-06: the wallet said "rejected" while
-      // the realm had already recorded the rejection). Verify against the
-      // chain before showing an error — a landed change is a success,
-      // not a failure.
-      const landed = await actionLanded(
-        () => listSubmissionsForBounty(id),
-        (subs) =>
-          subs.some((s) => s.id === submission.id && s.status === "rejected"),
-      );
-      if (landed) await confirmReject();
-      else setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyId(null);
-    }
+    // Preflight: the user confirms the decision before signing.
+    reviewTx.begin(
+      buildTxSummary({
+        action: `Reject submission #${submission.id}`,
+        functionName: "RejectContribution",
+        recipient: submission.developer,
+        irreversibilityNote:
+          "Rejection is recorded on-chain with your reason. The developer may submit corrected work or open a dispute.",
+      }),
+      {
+        buildMessage: (caller) =>
+          buildRejectContributionCall(caller, submission.id, reason),
+        verifyLanded: () =>
+          actionLanded(
+            () => listSubmissionsForBounty(id),
+            (subs) =>
+              subs.some((s) => s.id === submission.id && s.status === "rejected"),
+            { timeoutMs: 45_000, intervalMs: 2_000 },
+          ),
+        onBroadcast: (hash) => setTxHash(hash),
+        onConfirmed: confirmReject,
+        onFailed: (msg) => setActionError(msg),
+        onUnknown: (msg) => setActionMsg(msg),
+      },
+    );
   }
 
   async function onOpenDispute(submission: Submission) {
@@ -271,7 +378,8 @@ export default function ReviewPage({
     setTxHash(null);
     setBusyId(submission.id);
     // The success continuation, shared by the normal path and the
-    // wallet-false-negative path (see the catch below).
+    // wallet-false-negative path (the hook runs it only once the
+    // verifying read has proved the dispute landed).
     const confirmDispute = async () => {
       // Optimistic update: the submission and the bounty both move to
       // "disputed" as soon as the dispute is opened.
@@ -285,26 +393,30 @@ export default function ReviewPage({
         subs.some((s) => s.id === submission.id && s.status === "disputed"),
       );
     };
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildOpenDisputeCall(address, submission.id, reason),
-      );
-      setTxHash(result.hash);
-      await confirmDispute();
-    } catch (err) {
-      // The wallet can report a rejection for a transaction that actually
-      // landed — verify against the chain before showing an error.
-      const landed = await actionLanded(
-        () => listSubmissionsForBounty(id),
-        (subs) =>
-          subs.some((s) => s.id === submission.id && s.status === "disputed"),
-      );
-      if (landed) await confirmDispute();
-      else setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyId(null);
-    }
+    // Preflight: the user confirms the dispute before signing.
+    reviewTx.begin(
+      buildTxSummary({
+        action: `Open a dispute on submission #${submission.id}`,
+        functionName: "OpenDispute",
+        irreversibilityNote:
+          "Opening a dispute locks the bounty's settlement until the bounty owner resolves it. A resolved dispute is final.",
+      }),
+      {
+        buildMessage: (caller) =>
+          buildOpenDisputeCall(caller, submission.id, reason),
+        verifyLanded: () =>
+          actionLanded(
+            () => listSubmissionsForBounty(id),
+            (subs) =>
+              subs.some((s) => s.id === submission.id && s.status === "disputed"),
+            { timeoutMs: 45_000, intervalMs: 2_000 },
+          ),
+        onBroadcast: (hash) => setTxHash(hash),
+        onConfirmed: confirmDispute,
+        onFailed: (msg) => setActionError(msg),
+        onUnknown: (msg) => setActionMsg(msg),
+      },
+    );
   }
 
   async function onResolveDispute(dispute: Dispute, overturn: boolean) {
@@ -321,7 +433,8 @@ export default function ReviewPage({
     setTxHash(null);
     setBusyId(dispute.submissionId);
     // The success continuation, shared by the normal path and the
-    // wallet-false-negative path (see the catch below).
+    // wallet-false-negative path (the hook runs it only once the
+    // verifying read has proved the resolution landed).
     const confirmResolve = async () => {
       // Optimistic update: the dispute resolves and the submission lands
       // on its final status now; the confirming poll replaces them with
@@ -346,44 +459,44 @@ export default function ReviewPage({
         ),
       );
     };
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildResolveDisputeCall(address, dispute.id, overturn, reason),
-      );
-      setTxHash(result.hash);
-      await confirmResolve();
-    } catch (err) {
-      // The wallet can report a rejection for a transaction that actually
-      // landed — verify against the chain before showing an error. A
-      // resolved dispute is no longer "open".
-      const landed = await actionLanded(
-        () => listDisputesForBounty(id),
-        (disps) =>
-          disps.some((d) => d.id === dispute.id && d.status !== "open"),
-      );
-      if (landed) await confirmResolve();
-      else setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyId(null);
-    }
+    // Preflight: the user confirms the resolution before signing.
+    reviewTx.begin(
+      buildTxSummary({
+        action: overturn
+          ? `Overturn dispute #${dispute.id} — approve submission #${dispute.submissionId}`
+          : `Uphold dispute #${dispute.id} — keep submission #${dispute.submissionId} rejected`,
+        functionName: "ResolveDispute",
+        irreversibilityNote: overturn
+          ? "Overturning approves the submission, and its reward can then be released exactly once. A resolved dispute is final."
+          : "Upholding keeps the rejection and restores the bounty. A resolved dispute is final.",
+      }),
+      {
+        buildMessage: (caller) =>
+          buildResolveDisputeCall(caller, dispute.id, overturn, reason),
+        verifyLanded: () =>
+          actionLanded(
+            () => listDisputesForBounty(id),
+            (disps) =>
+              disps.some((d) => d.id === dispute.id && d.status !== "open"),
+            { timeoutMs: 45_000, intervalMs: 2_000 },
+          ),
+        onBroadcast: (hash) => setTxHash(hash),
+        onConfirmed: confirmResolve,
+        onFailed: (msg) => setActionError(msg),
+        onUnknown: (msg) => setActionMsg(msg),
+      },
+    );
   }
 
   async function onRelease(submission: Submission) {
     if (!bounty || !address || id === null) return;
-    if (
-      !window.confirm(
-        `Release ${formatGnot(bounty.budgetUgnot)} GNOT to ${shortAddress(submission.developer)} ` +
-          `for submission #${submission.id}? The escrow pays exactly once — a second release is refused on-chain.`,
-      )
-    )
-      return;
     setActionError(null);
     setActionMsg(null);
     setTxHash(null);
     setBusyId(submission.id);
     // The success continuation, shared by the normal path and the
-    // wallet-false-negative path (see the catch below).
+    // wallet-false-negative path (the hook runs it only once the
+    // verifying read has proved the settlement record exists).
     const confirmRelease = async () => {
       // Optimistic update: the escrow pays as soon as the wallet approves
       // — show the bounty as paid now; the confirming poll and the
@@ -393,7 +506,16 @@ export default function ReviewPage({
         subs.some((s) => s.id === submission.id && s.status === "approved"),
       );
       // refreshAfter reloads settlements; confirm the settlement exists.
-      const st = await getSettlement(submission.id).catch(() => null);
+      // A missing settlement means the release has not been recorded yet;
+      // a read failure is reported, not mistaken for "not paid".
+      let st: Settlement | null = null;
+      try {
+        st = await getSettlementOrNull(submission.id);
+      } catch (err) {
+        setActionMsg(
+          `Reward release confirmed on-chain — the payment record could not be read just now (${errorMessage(err)}). Check the settlement below or retry.`,
+        );
+      }
       if (st) {
         setSettlements((prev) => new Map(prev).set(submission.id, st));
         setActionMsg(
@@ -401,26 +523,33 @@ export default function ReviewPage({
         );
       }
     };
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildReleaseRewardCall(address, submission.id),
-      );
-      setTxHash(result.hash);
-      await confirmRelease();
-    } catch (err) {
-      // The wallet can report a rejection for a transaction that actually
-      // landed — verify against the chain before showing an error. A
-      // release is confirmed by the settlement record it creates.
-      const landed = await actionLanded(
-        () => getSettlement(submission.id),
-        (st) => st !== null,
-      );
-      if (landed) await confirmRelease();
-      else setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusyId(null);
-    }
+    // Preflight replaces the old window.confirm. The verifying read is
+    // the settlement record itself: "Paid" is only shown once
+    // GetSettlement returns it — never from the tx hash alone.
+    reviewTx.begin(
+      buildTxSummary({
+        action: `Release ${formatGnot(bounty.budgetUgnot)} GNOT for submission #${submission.id}`,
+        functionName: "ReleaseReward",
+        amountUgnot: bounty.budgetUgnot,
+        recipient: submission.developer,
+        irreversibilityNote:
+          "The escrow pays exactly once — a second release is refused on-chain.",
+      }),
+      {
+        buildMessage: (caller) =>
+          buildReleaseRewardCall(caller, submission.id),
+        verifyLanded: () =>
+          actionLanded(
+            () => getSettlementOrNull(submission.id),
+            (st) => st !== null,
+            { timeoutMs: 45_000, intervalMs: 2_000 },
+          ),
+        onBroadcast: (hash) => setTxHash(hash),
+        onConfirmed: confirmRelease,
+        onFailed: (msg) => setActionError(msg),
+        onUnknown: (msg) => setActionMsg(msg),
+      },
+    );
   }
 
   const inputCls =
@@ -435,6 +564,18 @@ export default function ReviewPage({
         <div className="rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-3 text-sm text-red-200">
           Could not load this bounty: {error}
         </div>
+        {id !== null && Number.isInteger(id) && id > 0 && (
+          <div>
+            <button
+              type="button"
+              onClick={retryLoad}
+              disabled={loading}
+              className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
+            >
+              {loading ? "Retrying…" : "Retry"}
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -452,6 +593,12 @@ export default function ReviewPage({
       </div>
     );
   }
+
+  const failedSections = [
+    sectionErrors.submissions ? "submissions" : null,
+    sectionErrors.disputes ? "disputes" : null,
+    sectionErrors.settlements ? "settlements" : null,
+  ].filter((x): x is string => x !== null);
 
   return (
     <div className="flex flex-col gap-6">
@@ -480,6 +627,45 @@ export default function ReviewPage({
         </p>
       </div>
 
+      <LifecycleTimeline
+        bounty={bounty}
+        submissions={submissions}
+        settlements={[...settlements.values()]}
+      />
+
+      {refreshError && (
+        <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
+          Could not refresh this bounty: {refreshError} Showing the last
+          loaded state.
+          <button
+            type="button"
+            onClick={retryLoad}
+            disabled={loading}
+            className="ml-2 font-medium underline disabled:opacity-60"
+          >
+            {loading ? "Retrying…" : "Retry"}
+          </button>
+        </div>
+      )}
+
+      {failedSections.length > 0 && (
+        <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
+          Some on-chain data could not be loaded ({failedSections.join(", ")}).
+          What is shown below may be incomplete — a section that failed to
+          load is not the same as an empty one.
+          {sectionErrors.settlements &&
+            " An approved submission shown without a payment may already be paid."}
+          <button
+            type="button"
+            onClick={retryLoad}
+            disabled={loading}
+            className="ml-2 font-medium underline disabled:opacity-60"
+          >
+            {loading ? "Retrying…" : "Retry"}
+          </button>
+        </div>
+      )}
+
       {isDisputed && (
         <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
           This bounty is disputed — settlement is locked until the dispute is
@@ -504,7 +690,19 @@ export default function ReviewPage({
         </div>
       )}
 
-      {submissions.length === 0 ? (
+      {sectionErrors.submissions ? (
+        <div className="rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-3 text-sm text-red-200">
+          Could not load submissions: {sectionErrors.submissions}
+          <button
+            type="button"
+            onClick={retryLoad}
+            disabled={loading}
+            className="ml-2 font-medium underline disabled:opacity-60"
+          >
+            {loading ? "Retrying…" : "Retry"}
+          </button>
+        </div>
+      ) : submissions.length === 0 ? (
         <div className="rounded-xl border border-dashed border-zinc-700 p-8 text-center text-sm text-zinc-500">
           No submissions yet. When a developer submits work, it appears here
           for review.
@@ -629,18 +827,18 @@ export default function ReviewPage({
                       <button
                         type="button"
                         onClick={() => void onApprove(s)}
-                        disabled={busyId !== null}
+                        disabled={reviewTxPending}
                         className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
                       >
-                        {busyId === s.id ? "Working…" : "Approve"}
+                        {busyId === s.id && reviewTx.state.pending ? "Working…" : "Approve"}
                       </button>
                       <button
                         type="button"
                         onClick={() => void onReject(s)}
-                        disabled={busyId !== null}
+                        disabled={reviewTxPending}
                         className="rounded-lg border border-red-400/50 px-5 py-2.5 font-medium text-red-300 hover:bg-red-400/10 disabled:opacity-60"
                       >
-                        {busyId === s.id ? "Working…" : "Reject"}
+                        {busyId === s.id && reviewTx.state.pending ? "Working…" : "Reject"}
                       </button>
                     </div>
                     <p className="text-xs text-zinc-500">
@@ -662,13 +860,13 @@ export default function ReviewPage({
                         type="button"
                         onClick={() => void onRelease(s)}
                         disabled={
-                          busyId !== null ||
+                          reviewTxPending ||
                           walletStatus !== "connected" ||
                           isDisputed
                         }
                         className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
                       >
-                        {busyId === s.id
+                        {busyId === s.id && reviewTx.state.pending
                           ? "Working…"
                           : `Release ${formatGnot(bounty.budgetUgnot)} GNOT`}
                       </button>
@@ -715,11 +913,11 @@ export default function ReviewPage({
                           type="button"
                           onClick={() => void onOpenDispute(s)}
                           disabled={
-                            busyId !== null || walletStatus !== "connected"
+                            reviewTxPending || walletStatus !== "connected"
                           }
                           className="rounded-lg border border-amber-400/50 px-5 py-2.5 font-medium text-amber-200 hover:bg-amber-400/10 disabled:opacity-60"
                         >
-                          {busyId === s.id ? "Working…" : "Open a dispute"}
+                          {busyId === s.id && reviewTx.state.pending ? "Working…" : "Open a dispute"}
                         </button>
                       </div>
                     </div>
@@ -764,20 +962,20 @@ export default function ReviewPage({
                             <button
                               type="button"
                               onClick={() => void onResolveDispute(d, false)}
-                              disabled={busyId !== null}
+                              disabled={reviewTxPending}
                               className="rounded-lg border border-red-400/50 px-5 py-2.5 font-medium text-red-300 hover:bg-red-400/10 disabled:opacity-60"
                             >
-                              {busyId === s.id
+                              {busyId === s.id && reviewTx.state.pending
                                 ? "Working…"
                                 : "Uphold rejection"}
                             </button>
                             <button
                               type="button"
                               onClick={() => void onResolveDispute(d, true)}
-                              disabled={busyId !== null}
+                              disabled={reviewTxPending}
                               className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
                             >
-                              {busyId === s.id
+                              {busyId === s.id && reviewTx.state.pending
                                 ? "Working…"
                                 : "Overturn — approve"}
                             </button>
@@ -824,6 +1022,18 @@ export default function ReviewPage({
         </ul>
       )}
 
+      {reviewTx.state.phase === "preflight" && reviewTx.state.summary && (
+        <TxSummary
+          summary={reviewTx.state.summary}
+          onConfirm={() => void reviewTx.confirm()}
+          onCancel={() => reviewTx.cancelPreflight()}
+        />
+      )}
+      <TxStatusStepper
+        state={reviewTx.state}
+        onCheckStatus={() => void reviewTx.checkStatus()}
+        onDismiss={() => reviewTx.reset()}
+      />
       {actionError && (
         <div className="rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-3 text-sm text-red-200">
           {actionError}

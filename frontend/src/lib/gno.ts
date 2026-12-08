@@ -155,6 +155,123 @@ export function gnoObjectId(tv: GnoTypedValue): string {
 }
 
 // ---------------------------------------------------------------------------
+// Read resilience: bounded retries + typed outcomes
+// ---------------------------------------------------------------------------
+
+/**
+ * The three outcomes of a realm read that may legitimately have nothing
+ * to return (a missing settlement, a missing dispute). Callers must
+ * handle all three: "ok" carries the value, "not-found" is the realm's
+ * recognized absence (safe to render as none), and "unavailable" is a
+ * transport/RPC/parse failure that must surface as an error — never as
+ * an empty list or a missing record.
+ */
+export type ReadOutcome<T> =
+  | { status: "ok"; value: T }
+  | { status: "not-found" }
+  | { status: "unavailable"; error: unknown };
+
+/**
+ * Run a read that may legitimately be absent. Only the predicate's
+ * recognized not-found maps to "not-found"; every other failure becomes
+ * "unavailable" so the caller can tell an outage from an absence.
+ */
+export async function readOptional<T>(
+  fn: () => Promise<T>,
+  isNotFound: (err: unknown) => boolean,
+): Promise<ReadOutcome<T>> {
+  try {
+    return { status: "ok", value: await fn() };
+  } catch (err) {
+    if (isNotFound(err)) return { status: "not-found" };
+    return { status: "unavailable", error: err };
+  }
+}
+
+/**
+ * True for errors that may clear on retry: transport/RPC failures.
+ * Realm panics and recognized not-founds are final — retrying them
+ * would only delay the same answer — as are malformed responses and
+ * errors from any other layer.
+ */
+export function isTransientReadError(err: unknown): boolean {
+  if (!(err instanceof GnoQueryError)) return false;
+  const msg = err.message.toLowerCase();
+  if (msg.includes("not found")) return false;
+  if (msg.includes("unexpected")) return false;
+  return (
+    msg.includes("cannot reach") ||
+    msg.includes("answered http") ||
+    msg.includes("rpc error") ||
+    msg.includes("no response") ||
+    msg.includes("timed out") ||
+    msg.includes("timeout") ||
+    msg.includes("aborted") ||
+    msg.includes("network") ||
+    msg.includes("fetch failed") ||
+    msg.includes("econnrefused") ||
+    msg.includes("econnreset") ||
+    msg.includes("socket hang up")
+  );
+}
+
+export interface ReadRetryOptions {
+  /** Total attempts including the first (default 3). */
+  maxAttempts?: number;
+  /** Delay before the first retry in ms; doubled after each attempt (default 300). */
+  baseDelayMs?: number;
+  /** Delay implementation — inject a no-op in tests to skip real waits. */
+  sleep?: (ms: number) => Promise<void>;
+}
+
+/**
+ * Run a read with bounded retries for transient RPC/network failures.
+ * Realm panics, recognized not-founds and parse errors are rethrown
+ * immediately — they are final, not flaky.
+ */
+export async function withReadRetry<T>(
+  fn: () => Promise<T>,
+  {
+    maxAttempts = 3,
+    baseDelayMs = 300,
+    sleep = (ms: number) => new Promise((r) => setTimeout(r, ms)),
+  }: ReadRetryOptions = {},
+): Promise<T> {
+  let attempt = 0;
+  for (;;) {
+    try {
+      return await fn();
+    } catch (err) {
+      attempt += 1;
+      if (attempt >= maxAttempts || !isTransientReadError(err)) throw err;
+      await sleep(baseDelayMs * 2 ** (attempt - 1));
+    }
+  }
+}
+
+/**
+ * Stale-response guard for async page loads: each load takes an epoch
+ * with `next()`; `isCurrent(epoch)` is true only for the latest load.
+ * A load that started before a navigation or refresh must drop its
+ * results instead of overwriting the newer load's state.
+ */
+export interface LoadEpoch {
+  isCurrent(epoch: number): boolean;
+  next(): number;
+}
+
+export function createLoadEpoch(): LoadEpoch {
+  let current = 0;
+  return {
+    isCurrent: (epoch: number) => epoch === current,
+    next: () => {
+      current += 1;
+      return current;
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
 // Raw ABCI queries
 // ---------------------------------------------------------------------------
 
@@ -167,6 +284,16 @@ interface AbciResponseBase {
 }
 
 async function abciQuery(
+  path: "vm/qeval_json" | "vm/qobject_json",
+  data: string,
+  rpcUrl: string = GNO_RPC_URL,
+): Promise<AbciResponseBase> {
+  // Reads are idempotent, so a transient transport failure is worth a
+  // bounded retry round before the caller has to report an outage.
+  return withReadRetry(() => abciQueryOnce(path, data, rpcUrl));
+}
+
+async function abciQueryOnce(
   path: "vm/qeval_json" | "vm/qobject_json",
   data: string,
   rpcUrl: string = GNO_RPC_URL,
@@ -469,6 +596,26 @@ export function isSettlementNotFound(err: unknown): boolean {
 }
 
 /**
+ * The settlement for a submission, or null when the realm has not
+ * recorded one yet — the normal approved-but-unpaid case. Only the
+ * realm's recognized "settlement not found" maps to null; every other
+ * failure (network, RPC, parse) propagates so callers never mistake an
+ * outage for "not paid yet".
+ */
+export async function getSettlementOrNull(
+  submissionId: number,
+  rpcUrl: string = GNO_RPC_URL,
+  realmPath: string = REALM_PATH,
+): Promise<Settlement | null> {
+  const outcome = await readOptional(
+    () => getSettlement(submissionId, rpcUrl, realmPath),
+    isSettlementNotFound,
+  );
+  if (outcome.status === "unavailable") throw outcome.error;
+  return outcome.status === "ok" ? outcome.value : null;
+}
+
+/**
  * All recorded settlements, newest first. The realm keys settlements by
  * submission ID and panics for submissions with none, so this enumerates
  * submissions and keeps the ones that resolve — a missing settlement for
@@ -714,21 +861,47 @@ export async function listDisputes(
 }
 
 /**
- * The open dispute for a submission, or null when there is none. The realm
- * panics when no dispute is open for the submission, so a missing dispute
- * is the normal no-dispute case, not an error.
+ * True only for the realm's expected "no open dispute for this
+ * submission" response. GetDisputeBySubmission panics with
+ * errDisputeNotFound ("dispute not found") when none is open; every
+ * other failure — timeout, RPC outage, malformed response, parse error —
+ * is NOT a missing dispute and must not be swallowed as one.
+ */
+export function isDisputeNotFound(err: unknown): boolean {
+  return (
+    err instanceof GnoQueryError &&
+    err.message.toLowerCase().includes("dispute not found")
+  );
+}
+
+/**
+ * The open dispute for a submission, or null when there is none. Only
+ * the realm's recognized "dispute not found" maps to null — the normal
+ * no-dispute case. A network/RPC/parse failure propagates so callers
+ * never mistake an outage for "no dispute".
  */
 export async function getDisputeBySubmission(
   submissionId: number,
   rpcUrl: string = GNO_RPC_URL,
   realmPath: string = REALM_PATH,
 ): Promise<Dispute | null> {
-  const results = await qevalJSON(
-    `GetDisputeBySubmission(${submissionId})`,
-    rpcUrl,
-    realmPath,
-  ).catch(() => null);
-  if (!results || results.length !== 1) return null;
+  const outcome = await readOptional(
+    () =>
+      qevalJSON(
+        `GetDisputeBySubmission(${submissionId})`,
+        rpcUrl,
+        realmPath,
+      ),
+    isDisputeNotFound,
+  );
+  if (outcome.status === "not-found") return null;
+  if (outcome.status === "unavailable") throw outcome.error;
+  const results = outcome.value;
+  if (results.length !== 1) {
+    throw new GnoQueryError(
+      `GetDisputeBySubmission(${submissionId}) returned ${results.length} results, expected 1`,
+    );
+  }
   const objectId = gnoObjectId(results[0]);
   const fields = await qobjectJSON(objectId, rpcUrl);
   return parseDispute(fields);

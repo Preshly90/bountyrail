@@ -4,8 +4,11 @@
 "use client";
 
 import Link from "next/link";
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import PhaseNotice from "../../components/PhaseNotice";
+import { LifecycleTimeline } from "../../../src/components/LifecycleTimeline";
+import { TxStatusStepper } from "../../../src/components/TxStatusStepper";
+import { TxSummary } from "../../../src/components/TxSummary";
 import { shortAddress, useWallet } from "../../../src/components/WalletProvider";
 import { REALM_PATH, realmWebUrl, txRpcUrl } from "../../../src/lib/config";
 import {
@@ -14,17 +17,17 @@ import {
   buildOpenBountyCall,
   buildSubmitContributionCall,
   buildUpdateBountyCall,
-  callRealm,
-  ensureNetwork,
 } from "../../../src/lib/adena";
+import { parseUgnotAmount } from "../../../src/lib/amount";
 import {
+  createLoadEpoch,
   dateFromDeadlineHeight,
   deadlineHeightFromDate,
   estimateBlockTimeSeconds,
   formatGnot,
   getBounty,
   getChainInfo,
-  getSettlement,
+  getSettlementOrNull,
   listDisputesForBounty,
   listSubmissionsForBounty,
   pollUntil,
@@ -35,10 +38,26 @@ import {
   type Submission,
 } from "../../../src/lib/gno";
 import { notifyChainChanged, useChainRefresh } from "../../../src/lib/chainRefresh";
+import { buildTxSummary, useRealmCall } from "../../../src/lib/useRealmCall";
 
 function toDatetimeLocal(d: Date): string {
   const pad = (n: number) => String(n).padStart(2, "0");
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+/** Readable message for a failed section read. */
+function errorMessage(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+/**
+ * Per-section read failures. A section that failed to load is recorded
+ * here — it is never rendered as empty. Absent means it loaded fine.
+ */
+interface SectionErrors {
+  submissions?: string;
+  disputes?: string;
+  settlements?: string;
 }
 
 export default function BountyDetailPage({
@@ -50,12 +69,24 @@ export default function BountyDetailPage({
   const [id, setId] = useState<number | null>(null);
   const [bounty, setBounty] = useState<Bounty | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [loading, setLoading] = useState(true);
+  // Sections that failed to load on the latest read — rendered as errors,
+  // never as empty.
+  const [sectionErrors, setSectionErrors] = useState<SectionErrors>({});
+  // A background refresh that failed while a bounty was already on
+  // screen: the last good state stays, with this banner on top.
+  const [refreshError, setRefreshError] = useState<string | null>(null);
   const [chainHeight, setChainHeight] = useState<number | null>(null);
   const [blockTime, setBlockTime] = useState(3.4);
   const [actionError, setActionError] = useState<string | null>(null);
   const [actionMsg, setActionMsg] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
-  const [busy, setBusy] = useState(false);
+  // Shared transaction UX (blueprint §4) for the owner actions
+  // (update / fund / open / close): preflight summary, the five tx
+  // states, duplicate-submission guard, never a blind resubmit.
+  const ownerTx = useRealmCall();
+  const ownerTxPending =
+    ownerTx.state.pending || ownerTx.state.phase === "preflight";
 
   // Submission form + submissions list.
   const [submissions, setSubmissions] = useState<Submission[]>([]);
@@ -67,7 +98,12 @@ export default function BountyDetailPage({
   const [hashFileName, setHashFileName] = useState<string | null>(null);
   const [submitError, setSubmitError] = useState<string | null>(null);
   const [submitMsg, setSubmitMsg] = useState<string | null>(null);
-  const [submitBusy, setSubmitBusy] = useState(false);
+  // Shared transaction UX (blueprint §4) for the submission form —
+  // a separate instance from the owner actions, so each surface shows
+  // its own preflight summary and tx status.
+  const submitTx = useRealmCall();
+  const submitTxPending =
+    submitTx.state.pending || submitTx.state.phase === "preflight";
 
   // Update form state (prefilled once the bounty loads).
   const [title, setTitle] = useState("");
@@ -85,15 +121,37 @@ export default function BountyDetailPage({
   // state after a wallet-approved step.
   const refreshToken = useChainRefresh();
 
-  const load = useCallback(async (bountyId: number) => {
+  // Stale-response guard: every load takes an epoch, and only the latest
+  // load may write state — a slow read that lands after a navigation or
+  // a refresh must not overwrite the newer load's data.
+  const loadEpochRef = useRef(createLoadEpoch());
+  // The last bounty successfully read, so a background refresh that fails
+  // can keep showing it instead of wiping the page to an error screen.
+  const bountyRef = useRef<Bounty | null>(null);
+
+  /**
+   * Load the bounty and its sections. Returns true only when the bounty
+   * read itself succeeded — callers that announce the change to other
+   * pages (notifyChainChanged) must wait for that confirmation. Section
+   * failures do not fail the load: each section records its own error
+   * and the rest still render.
+   */
+  const load = useCallback(async (bountyId: number): Promise<boolean> => {
+    const epoch = loadEpochRef.current.next();
+    const isCurrent = () => loadEpochRef.current.isCurrent(epoch);
+    setLoading(true);
     setError(null);
+    setRefreshError(null);
+    setSectionErrors({});
     try {
       const [b, info, bt] = await Promise.all([
         getBounty(bountyId),
         getChainInfo().catch(() => null),
         estimateBlockTimeSeconds(),
       ]);
+      if (!isCurrent()) return false;
       setBounty(b);
+      bountyRef.current = b;
       setTitle(b.title);
       setDescription(b.description);
       setSkills(b.skills.join(", "));
@@ -103,21 +161,66 @@ export default function BountyDetailPage({
         setChainHeight(info.height);
         setDeadline(toDatetimeLocal(dateFromDeadlineHeight(b.deadlineHeight, info.height, bt)));
       }
-      // Submissions + their settlements (decision history).
-      const subs = await listSubmissionsForBounty(bountyId).catch(() => []);
-      setSubmissions(subs);
-      const disps = await listDisputesForBounty(bountyId).catch(() => []);
-      setDisputes(disps);
+      // Submissions and disputes load independently: a failure in one
+      // must not hide the other, and must never render as "none".
+      const [subsResult, dispsResult] = await Promise.allSettled([
+        listSubmissionsForBounty(bountyId),
+        listDisputesForBounty(bountyId),
+      ]);
+      if (!isCurrent()) return false;
+      const nextErrors: SectionErrors = {};
+      let subs: Submission[] = [];
+      if (subsResult.status === "fulfilled") {
+        subs = subsResult.value;
+        setSubmissions(subs);
+      } else {
+        nextErrors.submissions = errorMessage(subsResult.reason);
+      }
+      if (dispsResult.status === "fulfilled") {
+        setDisputes(dispsResult.value);
+      } else {
+        nextErrors.disputes = errorMessage(dispsResult.reason);
+      }
+      // Settlements for approved submissions. A missing settlement is the
+      // normal approved-but-unpaid case (getSettlementOrNull returns null
+      // for it); only a real read failure is recorded as an error.
       const settled = new Map<number, Settlement>();
-      for (const s of subs) {
-        if (s.status === "approved") {
-          const st = await getSettlement(s.id).catch(() => null);
-          if (st) settled.set(s.id, st);
+      const approved = subs.filter((s) => s.status === "approved");
+      if (approved.length > 0) {
+        const stResults = await Promise.allSettled(
+          approved.map(async (s) => {
+            const st = await getSettlementOrNull(s.id);
+            return st ? { id: s.id, settlement: st } : null;
+          }),
+        );
+        if (!isCurrent()) return false;
+        for (const r of stResults) {
+          if (r.status === "fulfilled") {
+            if (r.value) settled.set(r.value.id, r.value.settlement);
+          } else {
+            nextErrors.settlements = errorMessage(r.reason);
+          }
         }
       }
+      if (!isCurrent()) return false;
       setSettlements(settled);
+      setSectionErrors(nextErrors);
+      return true;
     } catch (err) {
-      setError(err instanceof Error ? err.message : String(err));
+      if (!isCurrent()) return false;
+      const message = errorMessage(err);
+      // A background refresh failing must not wipe the bounty already on
+      // screen — keep the last good state and say the refresh failed.
+      // (The id check matters after navigation: a failed load for a new
+      // bounty must not keep showing the previous bounty as current.)
+      if (bountyRef.current && bountyRef.current.id === bountyId) {
+        setRefreshError(message);
+      } else {
+        setError(message);
+      }
+      return false;
+    } finally {
+      if (isCurrent()) setLoading(false);
     }
   }, []);
 
@@ -130,6 +233,10 @@ export default function BountyDetailPage({
       else if (id !== null) setError("Invalid bounty ID.");
     });
   }, [id, load, refreshToken]);
+
+  function retryLoad() {
+    if (id !== null && Number.isInteger(id) && id > 0) void load(id);
+  }
 
   const isOwner = !!address && !!bounty && address === bounty.owner;
   const canUpdate =
@@ -152,22 +259,27 @@ export default function BountyDetailPage({
       });
       setBounty(updated);
       setActionMsg(`${action} confirmed on-chain.`);
-      // The realm recorded it: announce it so every other page
-      // (marketplace, dashboard, escrow, …) refetches immediately
-      // instead of showing the old state until a manual refresh.
-      notifyChainChanged();
+      // Re-read everything (submissions, disputes, settlements) with the
+      // same error discipline as the initial load, then announce it so
+      // every other page (marketplace, dashboard, escrow, …) refetches
+      // immediately — but only once that re-read has confirmed the new
+      // state, never right after broadcast.
+      const ok = await load(id);
+      if (ok) notifyChainChanged();
     } catch {
       // The transaction is committed (COMMIT broadcast), so the optimistic
       // state already shown is correct — the RPC read is just lagging the
       // block. Do not overwrite it with a stale re-read; re-read after a
-      // short delay, when the RPC has caught up, and announce it so every
-      // page picks the confirmed state up.
+      // short delay, when the RPC has caught up, and announce it only
+      // once that re-read has confirmed the new state.
       setActionMsg(
         `${action} confirmed on-chain — the display is still catching up and will update shortly.`,
       );
       window.setTimeout(() => {
-        if (id !== null) void load(id);
-        notifyChainChanged();
+        if (id === null) return;
+        void load(id).then((ok) => {
+          if (ok) notifyChainChanged();
+        });
       }, 5_000);
     }
   }
@@ -190,21 +302,19 @@ export default function BountyDetailPage({
     if (deadlineDate.getTime() - Date.now() < 60 * 60 * 1000) {
       return setActionError("Deadline must be at least 1 hour in the future.");
     }
-    setBusy(true);
-    // The deadline height is computed up front so the success
-    // continuation and the failure check below can both use it.
+    // The deadline height is computed up front so the preflight
+    // summary and the verifying read below can both use it.
     let deadlineHeight: number;
     try {
-      await ensureNetwork();
       const info = await getChainInfo();
       deadlineHeight = deadlineHeightFromDate(deadlineDate, info.height, blockTime);
     } catch (err) {
       setActionError(err instanceof Error ? err.message : String(err));
-      setBusy(false);
       return;
     }
     // The success continuation, shared by the normal path and the
-    // wallet-false-negative path (see the catch below).
+    // wallet-false-negative path (the hook runs it only once the
+    // verifying read has proved the update landed).
     const confirmUpdate = async () => {
       // Optimistic update: the transaction is committed, so show the new
       // values immediately instead of waiting for the RPC read to catch
@@ -223,48 +333,57 @@ export default function BountyDetailPage({
       );
       await refreshAfter("Update", (b) => b.title === t && b.deadlineHeight === deadlineHeight);
     };
-    try {
-      const result = await callRealm(
-        buildUpdateBountyCall(address, {
-          id,
-          title: t,
-          description,
-          skills: skillList.join(", "),
-          criteria,
-          deadlineHeight,
-        }),
-      );
-      setTxHash(result.hash);
-      await confirmUpdate();
-    } catch (err) {
-      // The wallet can report a rejection for a transaction that actually
-      // landed — verify against the chain before showing an error.
-      const landed = await actionLanded(
-        () => getBounty(id),
-        (b) => b.title === t && b.deadlineHeight === deadlineHeight,
-      );
-      if (landed) await confirmUpdate();
-      else setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+    // Preflight: the user confirms this summary before anything is
+    // signed. The hook re-verifies the live account, signs, and only
+    // reports success once the realm has recorded the new values.
+    ownerTx.begin(
+      buildTxSummary({
+        action: `Update bounty #${id}`,
+        functionName: "UpdateBounty",
+        irreversibilityNote:
+          "Updates are recorded on-chain. The new title, description, skills, criteria and deadline replace the old ones.",
+      }),
+      {
+        buildMessage: (caller) =>
+          buildUpdateBountyCall(caller, {
+            id,
+            title: t,
+            description,
+            skills: skillList.join(", "),
+            criteria,
+            deadlineHeight,
+          }),
+        verifyLanded: () =>
+          actionLanded(
+            () => getBounty(id),
+            (b) => b.title === t && b.deadlineHeight === deadlineHeight,
+            { timeoutMs: 45_000, intervalMs: 2_000 },
+          ),
+        onBroadcast: (hash) => setTxHash(hash),
+        onConfirmed: confirmUpdate,
+        onFailed: (msg) => setActionError(msg),
+        onUnknown: (msg) => setActionMsg(msg),
+      },
+    );
   }
 
   async function onFund() {
     if (!bounty || !address || id === null) return;
-    if (
-      !window.confirm(
-        `Fund bounty #${id} with the full budget of ${formatGnot(bounty.budgetUgnot)} GNOT? ` +
-          `The coins travel with this transaction and are held in escrow by the realm until an approved submission is paid (or you refund it).`,
-      )
-    )
-      return;
     setActionError(null);
     setActionMsg(null);
     setTxHash(null);
-    setBusy(true);
+    // Shared amount validation: the budget travels with the call as
+    // coins, so a malformed amount must fail here, not on-chain.
+    let budgetUgnot: number;
+    try {
+      budgetUgnot = parseUgnotAmount(bounty.budgetUgnot);
+    } catch (err) {
+      setActionError(err instanceof Error ? err.message : String(err));
+      return;
+    }
     // The success continuation, shared by the normal path and the
-    // wallet-false-negative path (see the catch below).
+    // wallet-false-negative path (the hook runs it only once the
+    // verifying read has proved the bounty is funded).
     const confirmFund = async () => {
       // Optimistic update: the escrow is funded as soon as the wallet
       // approves — show it now, confirm from the chain after.
@@ -276,96 +395,105 @@ export default function BountyDetailPage({
         (b) => b.status === "funded" && b.fundedUgnot === bounty.budgetUgnot,
       );
     };
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildFundBountyCall(address, id, bounty.budgetUgnot),
-      );
-      setTxHash(result.hash);
-      await confirmFund();
-    } catch (err) {
-      // The wallet can report a rejection for a transaction that actually
-      // landed — verify against the chain before showing an error.
-      const landed = await actionLanded(
-        () => getBounty(id),
-        (b) => b.status === "funded" && b.fundedUgnot === bounty.budgetUgnot,
-      );
-      if (landed) await confirmFund();
-      else setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+    // Preflight replaces the old window.confirm: the user confirms the
+    // amount and the escrow terms before anything is signed.
+    ownerTx.begin(
+      buildTxSummary({
+        action: `Fund bounty #${id}`,
+        functionName: "FundBounty",
+        amountUgnot: budgetUgnot,
+        recipient: "BountyRail realm escrow",
+        irreversibilityNote: `The full budget of ${formatGnot(budgetUgnot)} GNOT travels with this transaction and is held in escrow by the realm until an approved submission is paid (or you refund it).`,
+      }),
+      {
+        buildMessage: (caller) =>
+          buildFundBountyCall(caller, id, budgetUgnot),
+        verifyLanded: () =>
+          actionLanded(
+            () => getBounty(id),
+            (b) => b.status === "funded" && b.fundedUgnot === bounty.budgetUgnot,
+            { timeoutMs: 45_000, intervalMs: 2_000 },
+          ),
+        onBroadcast: (hash) => setTxHash(hash),
+        onConfirmed: confirmFund,
+        onFailed: (msg) => setActionError(msg),
+        onUnknown: (msg) => setActionMsg(msg),
+      },
+    );
   }
 
   async function onOpen() {
     if (!bounty || !address || id === null) return;
-    if (
-      !window.confirm(
-        `Open bounty #${id} for submissions? It is already funded in full (${formatGnot(bounty.budgetUgnot)} GNOT in escrow).`,
-      )
-    )
-      return;
     setActionError(null);
     setActionMsg(null);
     setTxHash(null);
-    setBusy(true);
     // The success continuation, shared by the normal path and the
-    // wallet-false-negative path (see the catch below).
+    // wallet-false-negative path (the hook runs it only once the
+    // verifying read has proved the bounty is open).
     const confirmOpen = async () => {
       // Optimistic update: show it open now; the confirming poll follows.
       setBounty((prev) => (prev ? { ...prev, status: "open" } : prev));
       await refreshAfter("Open", (b) => b.status === "open");
     };
-    try {
-      await ensureNetwork();
-      const result = await callRealm(buildOpenBountyCall(address, id));
-      setTxHash(result.hash);
-      await confirmOpen();
-    } catch (err) {
-      // The wallet can report a rejection for a transaction that actually
-      // landed — verify against the chain before showing an error.
-      const landed = await actionLanded(
-        () => getBounty(id),
-        (b) => b.status === "open",
-      );
-      if (landed) await confirmOpen();
-      else setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+    // Preflight replaces the old window.confirm.
+    ownerTx.begin(
+      buildTxSummary({
+        action: `Open bounty #${id} for submissions`,
+        functionName: "OpenBounty",
+        amountUgnot: bounty.budgetUgnot,
+        recipient: "BountyRail realm escrow",
+        irreversibilityNote: `It is already funded in full (${formatGnot(bounty.budgetUgnot)} GNOT in escrow). Opening is recorded on-chain.`,
+      }),
+      {
+        buildMessage: (caller) => buildOpenBountyCall(caller, id),
+        verifyLanded: () =>
+          actionLanded(
+            () => getBounty(id),
+            (b) => b.status === "open",
+            { timeoutMs: 45_000, intervalMs: 2_000 },
+          ),
+        onBroadcast: (hash) => setTxHash(hash),
+        onConfirmed: confirmOpen,
+        onFailed: (msg) => setActionError(msg),
+        onUnknown: (msg) => setActionMsg(msg),
+      },
+    );
   }
 
   async function onClose() {
     if (!bounty || !address || id === null) return;
-    if (!window.confirm(`Close bounty #${id} “${bounty.title}”? This cannot be undone.`)) return;
     setActionError(null);
     setActionMsg(null);
     setTxHash(null);
-    setBusy(true);
     // The success continuation, shared by the normal path and the
-    // wallet-false-negative path (see the catch below).
+    // wallet-false-negative path (the hook runs it only once the
+    // verifying read has proved the bounty is closed).
     const confirmClose = async () => {
       // Optimistic update: show it closed now; the confirming poll follows.
       setBounty((prev) => (prev ? { ...prev, status: "closed" } : prev));
       await refreshAfter("Close", (b) => b.status === "closed");
     };
-    try {
-      await ensureNetwork();
-      const result = await callRealm(buildCloseBountyCall(address, id));
-      setTxHash(result.hash);
-      await confirmClose();
-    } catch (err) {
-      // The wallet can report a rejection for a transaction that actually
-      // landed — verify against the chain before showing an error.
-      const landed = await actionLanded(
-        () => getBounty(id),
-        (b) => b.status === "closed",
-      );
-      if (landed) await confirmClose();
-      else setActionError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setBusy(false);
-    }
+    // Preflight replaces the old window.confirm.
+    ownerTx.begin(
+      buildTxSummary({
+        action: `Close bounty #${id}`,
+        functionName: "CloseBounty",
+        irreversibilityNote: "Closing a bounty cannot be undone.",
+      }),
+      {
+        buildMessage: (caller) => buildCloseBountyCall(caller, id),
+        verifyLanded: () =>
+          actionLanded(
+            () => getBounty(id),
+            (b) => b.status === "closed",
+            { timeoutMs: 45_000, intervalMs: 2_000 },
+          ),
+        onBroadcast: (hash) => setTxHash(hash),
+        onConfirmed: confirmClose,
+        onFailed: (msg) => setActionError(msg),
+        onUnknown: (msg) => setActionMsg(msg),
+      },
+    );
   }
 
   const canSubmit =
@@ -417,9 +545,9 @@ export default function BountyDetailPage({
     }
     setSubmitError(null);
     setSubmitMsg(null);
-    setSubmitBusy(true);
     // The success continuation, shared by the normal path and the
-    // wallet-false-negative path (see the catch below).
+    // wallet-false-negative path (the hook runs it only once the
+    // verifying read has proved the submission landed).
     const confirmSubmit = async () => {
       setSubmitMsg("Submission sent — waiting for the realm to record it…");
       // Optimistic update: an open bounty moves to "submitted" as soon as
@@ -440,43 +568,50 @@ export default function BountyDetailPage({
         notifyChainChanged();
       } catch {
         // Committed, RPC lagging: the optimistic bounty status already
-        // shows the submission; re-read shortly and announce it so the
-        // submission list (here and on the review page) fills in.
+        // shows the submission; re-read shortly and announce it only once
+        // that re-read has confirmed the new state, so the submission
+        // list (here and on the review page) fills in from confirmed data.
         setSubmitMsg(
           "Submission confirmed on-chain — the submission list is still catching up and will appear shortly.",
         );
         window.setTimeout(() => {
-          if (id !== null) void load(id);
-          notifyChainChanged();
+          if (id === null) return;
+          void load(id).then((ok) => {
+            if (ok) notifyChainChanged();
+          });
         }, 5_000);
       }
       setEvidenceHash("");
       setEvidenceRef("");
     };
-    try {
-      await ensureNetwork();
-      const result = await callRealm(
-        buildSubmitContributionCall(address, {
-          bountyId: id,
-          evidenceHash: hash,
-          evidenceRef: ref,
-        }),
-      );
-      setTxHash(result.hash);
-      await confirmSubmit();
-    } catch (err) {
-      // The wallet can report a rejection for a transaction that actually
-      // landed — verify against the chain before showing an error.
-      const landed = await actionLanded(
-        () => listSubmissionsForBounty(id),
-        (subs) =>
-          subs.some((s) => s.developer === address && s.status === "pending"),
-      );
-      if (landed) await confirmSubmit();
-      else setSubmitError(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSubmitBusy(false);
-    }
+    // Preflight: the user confirms the submission before signing.
+    submitTx.begin(
+      buildTxSummary({
+        action: `Submit work on bounty #${id}`,
+        functionName: "SubmitContribution",
+        irreversibilityNote:
+          "Your submission is recorded on-chain with its evidence. One live submission per developer per bounty — a rejected submission can be resubmitted with corrected work.",
+      }),
+      {
+        buildMessage: (caller) =>
+          buildSubmitContributionCall(caller, {
+            bountyId: id,
+            evidenceHash: hash,
+            evidenceRef: ref,
+          }),
+        verifyLanded: () =>
+          actionLanded(
+            () => listSubmissionsForBounty(id),
+            (subs) =>
+              subs.some((s) => s.developer === address && s.status === "pending"),
+            { timeoutMs: 45_000, intervalMs: 2_000 },
+          ),
+        onBroadcast: (hash) => setTxHash(hash),
+        onConfirmed: confirmSubmit,
+        onFailed: (msg) => setSubmitError(msg),
+        onUnknown: (msg) => setSubmitMsg(msg),
+      },
+    );
   }
 
   const inputCls =
@@ -491,6 +626,18 @@ export default function BountyDetailPage({
         <div className="rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-3 text-sm text-red-200">
           Could not load this bounty: {error}
         </div>
+        {id !== null && Number.isInteger(id) && id > 0 && (
+          <div>
+            <button
+              type="button"
+              onClick={retryLoad}
+              disabled={loading}
+              className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
+            >
+              {loading ? "Retrying…" : "Retry"}
+            </button>
+          </div>
+        )}
       </div>
     );
   }
@@ -515,6 +662,12 @@ export default function BountyDetailPage({
       ? dateFromDeadlineHeight(bounty.deadlineHeight, chainHeight, blockTime)
       : null;
 
+  const failedSections = [
+    sectionErrors.submissions ? "submissions" : null,
+    sectionErrors.disputes ? "disputes" : null,
+    sectionErrors.settlements ? "settlements" : null,
+  ].filter((x): x is string => x !== null);
+
   return (
     <div className="flex flex-col gap-6">
       <div>
@@ -532,6 +685,27 @@ export default function BountyDetailPage({
             : ` · deadline block ${bounty.deadlineHeight}`}
         </p>
       </div>
+
+      <LifecycleTimeline
+        bounty={bounty}
+        submissions={submissions}
+        settlements={[...settlements.values()]}
+      />
+
+      {refreshError && (
+        <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
+          Could not refresh this bounty: {refreshError} Showing the last
+          loaded state.
+          <button
+            type="button"
+            onClick={retryLoad}
+            disabled={loading}
+            className="ml-2 font-medium underline disabled:opacity-60"
+          >
+            {loading ? "Retrying…" : "Retry"}
+          </button>
+        </div>
+      )}
 
       <div className="grid gap-4 lg:grid-cols-3">
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5 lg:col-span-2">
@@ -652,11 +826,23 @@ export default function BountyDetailPage({
                 </label>
                 <button
                   type="submit"
-                  disabled={submitBusy}
+                  disabled={submitTxPending}
                   className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
                 >
-                  {submitBusy ? "Working…" : "Submit work on-chain"}
+                  {submitTx.state.pending ? "Working…" : "Submit work on-chain"}
                 </button>
+                {submitTx.state.phase === "preflight" && submitTx.state.summary && (
+                  <TxSummary
+                    summary={submitTx.state.summary}
+                    onConfirm={() => void submitTx.confirm()}
+                    onCancel={() => submitTx.cancelPreflight()}
+                  />
+                )}
+                <TxStatusStepper
+                  state={submitTx.state}
+                  onCheckStatus={() => void submitTx.checkStatus()}
+                  onDismiss={() => submitTx.reset()}
+                />
                 {submitError && (
                   <div className="rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-3 text-sm text-red-200">
                     {submitError}
@@ -682,6 +868,21 @@ export default function BountyDetailPage({
       </div>
 
       {/* Submissions & decision history — read from the realm. */}
+      {failedSections.length > 0 && (
+        <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
+          Some on-chain data could not be loaded ({failedSections.join(", ")}).
+          What is shown below may be incomplete — a section that failed to
+          load is not the same as an empty one.
+          <button
+            type="button"
+            onClick={retryLoad}
+            disabled={loading}
+            className="ml-2 font-medium underline disabled:opacity-60"
+          >
+            {loading ? "Retrying…" : "Retry"}
+          </button>
+        </div>
+      )}
       <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
         <div className="flex flex-wrap items-baseline justify-between gap-2">
           <h2 className="font-semibold">Submissions &amp; decisions</h2>
@@ -692,7 +893,19 @@ export default function BountyDetailPage({
             Review submissions →
           </Link>
         </div>
-        {submissions.length === 0 ? (
+        {sectionErrors.submissions ? (
+          <div className="mt-2 rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-3 text-sm text-red-200">
+            Could not load submissions: {sectionErrors.submissions}
+            <button
+              type="button"
+              onClick={retryLoad}
+              disabled={loading}
+              className="ml-2 font-medium underline disabled:opacity-60"
+            >
+              {loading ? "Retrying…" : "Retry"}
+            </button>
+          </div>
+        ) : submissions.length === 0 ? (
           <p className="mt-2 text-sm text-zinc-400">
             No submissions yet. When a developer submits work, it appears
             here with its evidence, status and the reviewer&apos;s decision.
@@ -800,10 +1013,33 @@ export default function BountyDetailPage({
             })}
           </ul>
         )}
+        {sectionErrors.settlements && (
+          <p className="mt-3 text-sm text-amber-300">
+            Settlement records could not be loaded:{" "}
+            {sectionErrors.settlements} — an approved submission shown
+            without a payment may already be paid.
+          </p>
+        )}
       </div>
 
       {/* Disputes — read from the realm. */}
-      {disputes.length > 0 && (
+      {sectionErrors.disputes ? (
+        <div className="rounded-xl border border-red-400/40 bg-red-400/10 p-5">
+          <h2 className="font-semibold">Disputes</h2>
+          <p className="mt-2 text-sm text-red-200">
+            Could not load disputes: {sectionErrors.disputes}
+          </p>
+          <button
+            type="button"
+            onClick={retryLoad}
+            disabled={loading}
+            className="mt-3 rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
+          >
+            {loading ? "Retrying…" : "Retry"}
+          </button>
+        </div>
+      ) : (
+        disputes.length > 0 && (
         <div className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5">
           <h2 className="font-semibold">Disputes</h2>
           <ul className="mt-3 flex flex-col gap-3">
@@ -857,6 +1093,7 @@ export default function BountyDetailPage({
             ))}
           </ul>
         </div>
+        )
       )}
 
       {/* Owner actions */}
@@ -882,10 +1119,10 @@ export default function BountyDetailPage({
                   <button
                     type="button"
                     onClick={() => void onFund()}
-                    disabled={busy}
+                    disabled={ownerTxPending}
                     className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
                   >
-                    {busy ? "Working…" : `Fund ${formatGnot(bounty.budgetUgnot)} GNOT`}
+                    {ownerTx.state.pending ? "Working…" : `Fund ${formatGnot(bounty.budgetUgnot)} GNOT`}
                   </button>
                 </>
               ) : (
@@ -897,10 +1134,10 @@ export default function BountyDetailPage({
                   <button
                     type="button"
                     onClick={() => void onOpen()}
-                    disabled={busy}
+                    disabled={ownerTxPending}
                     className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
                   >
-                    {busy ? "Working…" : "Open for submissions"}
+                    {ownerTx.state.pending ? "Working…" : "Open for submissions"}
                   </button>
                 </>
               )}
@@ -934,16 +1171,16 @@ export default function BountyDetailPage({
               <div className="flex flex-wrap gap-3">
                 <button
                   type="submit"
-                  disabled={busy}
+                  disabled={ownerTxPending}
                   className="rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:opacity-60"
                 >
-                  {busy ? "Working…" : "Save changes on-chain"}
+                  {ownerTx.state.pending ? "Working…" : "Save changes on-chain"}
                 </button>
                 {canClose && (
                   <button
                     type="button"
                     onClick={() => void onClose()}
-                    disabled={busy}
+                    disabled={ownerTxPending}
                     className="rounded-lg border border-red-400/50 px-5 py-2.5 font-medium text-red-300 hover:bg-red-400/10 disabled:opacity-60"
                   >
                     Close bounty
@@ -962,7 +1199,7 @@ export default function BountyDetailPage({
                 <button
                   type="button"
                   onClick={() => void onClose()}
-                  disabled={busy}
+                  disabled={ownerTxPending}
                   className="rounded-lg border border-red-400/50 px-5 py-2.5 font-medium text-red-300 hover:bg-red-400/10 disabled:opacity-60"
                 >
                   Close bounty
@@ -971,6 +1208,18 @@ export default function BountyDetailPage({
             </div>
           )}
 
+          {ownerTx.state.phase === "preflight" && ownerTx.state.summary && (
+            <TxSummary
+              summary={ownerTx.state.summary}
+              onConfirm={() => void ownerTx.confirm()}
+              onCancel={() => ownerTx.cancelPreflight()}
+            />
+          )}
+          <TxStatusStepper
+            state={ownerTx.state}
+            onCheckStatus={() => void ownerTx.checkStatus()}
+            onDismiss={() => ownerTx.reset()}
+          />
           {actionError && (
             <div className="mt-4 rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-3 text-sm text-red-200">
               {actionError}

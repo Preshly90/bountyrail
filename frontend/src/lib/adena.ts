@@ -15,14 +15,16 @@ import {
   makeMsgCallMessage,
 } from "@adena-wallet/sdk";
 import type { TransactionMessage } from "@adena-wallet/sdk";
-import {
-  GAS_FEE_UGNOT,
-  GAS_WANTED,
-  GNO_CHAIN_ID,
-  GNO_RPC_URL,
-  REALM_PATH,
-} from "./config";
+import { GAS_FEE_UGNOT, GAS_WANTED, REALM_PATH } from "./config";
 import { extractRealmError } from "./gno";
+import {
+  createWalletSessionController,
+  WalletSessionError,
+  type WalletAccount,
+  type WalletSessionController,
+} from "./walletSession";
+
+export type { WalletAccount };
 
 // Gas constants are part of this module's public contract (tests assert them).
 export { GAS_FEE_UGNOT, GAS_WANTED };
@@ -105,145 +107,104 @@ export function getSdk(): AdenaSDK {
   return sdk;
 }
 
-export interface WalletAccount {
-  address: string;
-  chainId: string;
+// ---------------------------------------------------------------------------
+// Session controller (blueprint §3): connect / ensureNetwork delegate here
+// so the timeout, single-flight, re-fetch-after-switch and state model
+// live in one place (./walletSession). The exported functions below keep
+// their old signatures and error types — only the internals changed.
+// ---------------------------------------------------------------------------
+
+let defaultSession: WalletSessionController | null = null;
+
+/**
+ * The shared session controller behind connectWallet()/ensureNetwork().
+ * Pages adopting the full state model in wave 2 should use this (or
+ * `requireLiveAccount()` before a write) instead of calling the raw SDK.
+ */
+export function getWalletSession(): WalletSessionController {
+  if (!defaultSession) {
+    defaultSession = createWalletSessionController(getSdk(), {
+      describeFailure: describeWalletFailure,
+    });
+  }
+  return defaultSession;
+}
+
+/** Map a controller failure onto this module's historical error types. */
+function mapSessionError(err: unknown): Error {
+  if (err instanceof WalletSessionError) {
+    switch (err.reason) {
+      case "rejected":
+      case "locked":
+      case "no-account":
+        return new AdenaRejectedError(err.message);
+      default:
+        return new AdenaError(err.message);
+    }
+  }
+  return err instanceof Error ? err : new AdenaError(String(err));
 }
 
 /**
  * Connect the Adena extension and return the active account.
  *
- * Two SDK quirks shape this (verified in @adena-wallet/sdk 0.1.3 source):
- * - `connectWallet()` swallows a rejected connection — its internal
- *   `connect()` catches the error and only logs it — so a rejection
- *   resolves instead of throwing.
- * - `isConnected()` is NOT a usable check for the Adena provider:
- *   `AdenaWalletProvider.isConnected()` is a stub that always returns
- *   UNSUPPORTED_TYPE/failure, so it can never report success even after
- *   the extension approves the connection. That was the real bug behind
- *   "connected inside Adena but not showing on the site": the approval
- *   succeeded and Adena recorded the site, but our `isConnected()` gate
- *   always failed and we threw AdenaRejectedError anyway.
- * `getAccount()` is the real proof instead: the extension only returns
- * an address when the site is connected. It is retried briefly because
- * on a slow phone the extension can record the approval a beat after
- * `addEstablish` resolves.
+ * Delegates to the session controller, which keeps the two SDK quirks
+ * documented below contained: `connectWallet()` swallows a rejected
+ * connection (it resolves instead of throwing) and `isConnected()` is a
+ * stub that always fails, so `getAccount()` is the real proof. The
+ * controller adds what this function used to lack: a finite timeout on
+ * the establish popup (a hung popup used to spin the UI forever — the
+ * state becomes "timed-out" with a no-popup recovery check), a
+ * single-flight guard so concurrent callers share one popup, and a
+ * live re-read of account AND network after any switch, so "connected"
+ * is only reported once both confirm.
  *
  * A third quirk (seen live 2026-12-06): on the user's phone the
  * establish popup's `AddEstablish` promise never resolves — the Connect
  * button spins forever — even though Adena records the site as
- * connected. The SDK's `connectWallet()` always opens that popup, so
- * this function tries `getAccount()` FIRST: when the site is already
- * connected, that returns the address with no popup at all and the
- * hanging establish step is skipped entirely. The popup is only opened
- * when the site is genuinely not connected yet.
+ * connected. The controller tries `getAccount()` FIRST: when the site is
+ * already connected, that returns the address with no popup at all and
+ * the hanging establish step is skipped entirely.
  */
-
-/** One getAccount() attempt. Returns the account, or null when the site is not connected (or the wallet is locked). Never opens a popup. */
-async function tryGetAccount(s: AdenaSDK): Promise<WalletAccount | null> {
-  try {
-    const res = await s.getAccount();
-    if (res.status === "success" && res.data?.address) {
-      return { address: res.data.address, chainId: res.data.chainId };
-    }
-    return null;
-  } catch {
-    return null;
-  }
-}
-
 export async function connectWallet(): Promise<WalletAccount> {
   if (!isAdenaInstalled()) throw new AdenaNotInstalledError();
-  const s = getSdk();
-
-  // Fast path: the site is often already connected in Adena — the
-  // extension records it even when an earlier popup never resolved on a
-  // slow phone. getAccount() proves it with no popup, so try that first.
-  const existing = await tryGetAccount(s);
-  if (existing) return existing;
-
-  // Not connected yet — open the establish popup via the SDK.
-  await s.connectWallet();
-  let res: Awaited<ReturnType<typeof s.getAccount>> | null = null;
-  for (let attempt = 0; attempt < 3; attempt++) {
-    try {
-      res = await s.getAccount();
-    } catch {
-      // getAccount() throws "not connect wallet" when the connection
-      // state never reached CONNECTED (rejected / popup dismissed /
-      // locked) — a retry cannot fix that, so stop.
-      res = null;
-      break;
-    }
-    if (res.status === "success" && res.data?.address) break;
-    if (attempt < 2) await new Promise((r) => setTimeout(r, 300));
+  try {
+    return await getWalletSession().connect();
+  } catch (err) {
+    throw mapSessionError(err);
   }
-  if (res?.status !== "success" || !res.data?.address) {
-    throw new AdenaRejectedError(
-      describeWalletFailure(
-        res?.type,
-        "Adena did not connect — the request may have been rejected, or the wallet may be locked. Approve the connection in the extension and try again.",
-      ),
-    );
-  }
-  return { address: res.data.address, chainId: res.data.chainId };
 }
 
-/** Switch the wallet to the configured chain, adding it first if needed. */
-export async function ensureNetwork(): Promise<void> {
-  const s = getSdk();
-  let net;
+/**
+ * Fetch the live account immediately before a write. A saved address is
+ * only a hint — this always reads `getAccount()` + `getNetwork()` from
+ * the extension, so a write can never sign as a stale or switched-away
+ * address, or on the wrong chain. Throws AdenaRejectedError /
+ * AdenaError when there is no usable live session. Never opens a popup
+ * and never switches networks.
+ */
+export async function requireLiveAccount(): Promise<WalletAccount> {
+  if (!isAdenaInstalled()) throw new AdenaNotInstalledError();
   try {
-    net = await s.getNetwork();
+    return await getWalletSession().requireLiveAccount();
   } catch (err) {
-    throw new AdenaError(
-      `Adena could not report its network: ${err instanceof Error ? err.message : String(err)} — unlock the wallet and try again.`,
-    );
+    throw mapSessionError(err);
   }
-  if (net.status !== "success") {
-    throw new AdenaError(
-      describeWalletFailure(
-        net.type,
-        `Adena could not report its network: ${net.message || net.type}`,
-      ),
-    );
+}
+
+/**
+ * Switch the wallet to the configured chain, adding it first if needed.
+ * The switch call's own success is never trusted: the controller
+ * re-reads the network (and account) live afterwards and throws when
+ * the chain is still wrong, so callers must not proceed on the switch
+ * call's word alone.
+ */
+export async function ensureNetwork(): Promise<void> {
+  try {
+    await getWalletSession().ensureNetwork();
+  } catch (err) {
+    throw mapSessionError(err);
   }
-  const current = net.data?.chainId;
-  if (current === GNO_CHAIN_ID) return;
-  const switched = await s.switchNetwork({ chainId: GNO_CHAIN_ID });
-  if (switched.status === "success") return;
-  if (switched.type === "UNADDED_NETWORK") {
-    const added = await s.addNetwork({
-      chainId: GNO_CHAIN_ID,
-      chainName:
-        GNO_CHAIN_ID === "onyx-1" ? "Gno Onyx Testnet" : "Gno Local Dev",
-      rpcUrl: GNO_RPC_URL,
-    });
-    if (added.status !== "success" && added.type !== "NETWORK_ALREADY_EXISTS") {
-      throw new AdenaError(
-        describeWalletFailure(
-          added.type,
-          `Could not add network ${GNO_CHAIN_ID} to Adena: ${added.message || added.type}`,
-        ),
-      );
-    }
-    const retry = await s.switchNetwork({ chainId: GNO_CHAIN_ID });
-    if (retry.status !== "success") {
-      throw new AdenaError(
-        describeWalletFailure(
-          retry.type,
-          `Could not switch Adena to ${GNO_CHAIN_ID}: ${retry.message || retry.type}`,
-        ),
-      );
-    }
-    return;
-  }
-  throw new AdenaError(
-    describeWalletFailure(
-      switched.type,
-      `Adena is on ${current ?? "an unknown network"}; switch it to ${GNO_CHAIN_ID} to use BountyRail.`,
-    ),
-  );
 }
 
 // ---------------------------------------------------------------------------

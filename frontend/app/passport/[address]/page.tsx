@@ -8,6 +8,8 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import { shortAddress } from "../../../src/components/WalletProvider";
+import { MetricCard } from "../../../src/components/SharedUi";
+import { ProvenanceBadge } from "../../../src/components/ProvenanceBadge";
 import { GNO_CHAIN_ID, GNO_RPC_URL, REALM_PATH, realmWebUrl } from "../../../src/lib/config";
 import {
   RealmNotDeployedError,
@@ -19,6 +21,10 @@ import {
   isGnoAddress,
   type Passport,
 } from "../../../src/lib/gno";
+import {
+  buildVerificationSummary,
+  provenanceOf,
+} from "../../../src/lib/passportProvenance";
 import { useChainRefresh } from "../../../src/lib/chainRefresh";
 
 export default function PassportPage({
@@ -101,6 +107,14 @@ export default function PassportPage({
     };
   }, [passport]);
 
+  // Read-only verification summary, derived only from the on-chain
+  // records above — settlement ids + paid block heights, dispute
+  // outcomes, and whether the profile counters agree with them.
+  const verification = useMemo(
+    () => (passport ? buildVerificationSummary(passport) : null),
+    [passport],
+  );
+
   return (
     <div className="flex flex-col gap-6">
       <div>
@@ -157,35 +171,117 @@ export default function PassportPage({
 
       {passport && (
         <>
+          <p className="max-w-2xl text-sm leading-relaxed text-zinc-400">
+            Every field below carries a provenance label.{" "}
+            <span className="font-medium text-zinc-200">
+              Verified on-chain
+            </span>{" "}
+            means the value comes from a realm record — a settlement, a
+            dispute, or a profile counter the chain maintains.{" "}
+            <span className="font-medium text-zinc-200">User-provided</span>{" "}
+            means a person typed it: it is shown as written and is never
+            proof of completed work. A link never proves work — the
+            settlement record does.
+          </p>
+
           <div className="grid gap-4 sm:grid-cols-4">
-            {[
-              ["Completed bounties", String(passport.profile.completed)],
-              [
-                "Rewards earned",
-                `${formatGnot(passport.profile.totalEarnedUgnot)} GNOT`,
-              ],
-              ["Submissions", String(passport.profile.submissions)],
-              ["Disputes", String(passport.disputedSubmissions.length)],
-            ].map(([label, value]) => (
-              <div
-                key={label}
-                className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5"
-              >
-                <p className="text-sm text-zinc-400">{label}</p>
-                <p className="mt-1 text-2xl font-bold">{value}</p>
-              </div>
-            ))}
+            <MetricCard
+              label="Completed bounties"
+              value={String(passport.profile.completed)}
+              sub="Settled and paid by the realm"
+            />
+            <MetricCard
+              label="Rewards earned"
+              value={`${formatGnot(passport.profile.totalEarnedUgnot)} GNOT`}
+              sub="Released from escrow"
+            />
+            <MetricCard
+              label="Submissions"
+              value={String(passport.profile.submissions)}
+              sub="All statuses, including unsettled"
+            />
+            <MetricCard
+              label="Disputes"
+              value={String(passport.disputedSubmissions.length)}
+              sub="Submissions currently in disputed status"
+            />
+          </div>
+          <div className="flex flex-wrap gap-2">
+            <ProvenanceBadge provenance={provenanceOf("completed")} />
+            <span className="text-xs text-zinc-500">
+              The four figures above are realm-maintained counters.
+            </span>
           </div>
 
-          {totals && !totals.agrees && (
-            <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
-              The profile totals and the settlement records below disagree —
-              the settlement list is the authoritative record. Profile says{" "}
-              {passport.profile.completed} completed /{" "}
-              {formatGnot(passport.profile.totalEarnedUgnot)} GNOT; the
-              settlements below total {passport.entries.length} /{" "}
-              {formatGnot(totals.entriesTotal)} GNOT.
-            </div>
+          {verification && (
+            <section
+              aria-label="Verification summary"
+              className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5"
+            >
+              <div className="flex flex-wrap items-center gap-2">
+                <h2 className="text-xl font-semibold">Verification summary</h2>
+                <ProvenanceBadge provenance="verified" />
+              </div>
+              <p className="mt-1 text-sm text-zinc-400">
+                Read-only, derived from the settlement and dispute records
+                below — nothing here is claimed beyond what the realm data
+                supports.
+              </p>
+              <dl className="mt-4 grid gap-3 text-sm sm:grid-cols-2">
+                <div>
+                  <dt className="text-zinc-500">Settlements on record</dt>
+                  <dd className="text-zinc-200">
+                    {verification.settlementCount} ·{" "}
+                    {formatGnot(verification.totalEarnedUgnot)} GNOT released
+                  </dd>
+                </div>
+                <div>
+                  <dt className="text-zinc-500">Dispute outcomes</dt>
+                  <dd className="text-zinc-200">
+                    {verification.disputes.total} total ·{" "}
+                    {verification.disputes.overturned} overturned ·{" "}
+                    {verification.disputes.upheld} upheld ·{" "}
+                    {verification.disputes.open} open
+                  </dd>
+                </div>
+              </dl>
+              {verification.settlementRefs.length > 0 && (
+                <div className="mt-4">
+                  <h3 className="text-sm font-medium text-zinc-300">
+                    Settlement references
+                  </h3>
+                  <ul className="mt-2 flex flex-col gap-1 text-sm text-zinc-400">
+                    {verification.settlementRefs.map((r) => (
+                      <li key={r.id} className="break-words">
+                        Settlement #{r.id} —{" "}
+                        {formatGnot(r.amountUgnot)} GNOT, paid at block{" "}
+                        {r.paidHeight}
+                      </li>
+                    ))}
+                  </ul>
+                  <p className="mt-2 text-xs text-zinc-500">
+                    The realm records no transaction hash on a settlement, so
+                    the settlement number and paid block height are the
+                    reference.
+                  </p>
+                </div>
+              )}
+              {!verification.profileAgrees && (
+                <p className="mt-4 rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
+                  The profile totals and the settlement records disagree —
+                  the settlement list is the authoritative record. Profile
+                  says {passport.profile.completed} completed /{" "}
+                  {formatGnot(passport.profile.totalEarnedUgnot)} GNOT; the
+                  settlements total {passport.entries.length} /{" "}
+                  {formatGnot(totals?.entriesTotal ?? 0)} GNOT.
+                </p>
+              )}
+              {verification.profileAgrees && (
+                <p className="mt-4 text-sm text-zinc-400">
+                  ✓ Profile counters agree with the settlement list.
+                </p>
+              )}
+            </section>
           )}
 
           {passport.profile.completed === 0 &&
@@ -222,7 +318,7 @@ export default function PassportPage({
                     className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5"
                   >
                     <div className="flex flex-wrap items-start justify-between gap-3">
-                      <h3 className="font-semibold leading-snug">
+                      <h3 className="flex min-w-0 flex-wrap items-center gap-2 font-semibold leading-snug break-words">
                         {entry.bounty ? (
                           <Link
                             href={`/bounties/${entry.bounty.id}`}
@@ -233,15 +329,28 @@ export default function PassportPage({
                         ) : (
                           `Bounty #${entry.settlement.bountyId}`
                         )}
+                        <ProvenanceBadge
+                          provenance={provenanceOf("bountyTitle")}
+                        />
                       </h3>
-                      <span className="font-bold text-emerald-400">
-                        {formatGnot(entry.settlement.amountUgnot)} GNOT
+                      <span className="flex shrink-0 flex-wrap items-center gap-2">
+                        <span className="font-bold text-emerald-400">
+                          {formatGnot(entry.settlement.amountUgnot)} GNOT
+                        </span>
+                        <ProvenanceBadge
+                          provenance={provenanceOf("settlementAmount")}
+                        />
                       </span>
                     </div>
-                    <p className="mt-1 text-sm text-zinc-500">
-                      Paid {paidLabel(entry.settlement.paidHeight)} ·
-                      settlement #{entry.settlement.id} · submission #
-                      {entry.settlement.submissionId}
+                    <p className="mt-1 flex flex-wrap items-center gap-2 text-sm text-zinc-500">
+                      <span>
+                        Paid {paidLabel(entry.settlement.paidHeight)} ·
+                        settlement #{entry.settlement.id} · submission #
+                        {entry.settlement.submissionId}
+                      </span>
+                      <ProvenanceBadge
+                        provenance={provenanceOf("settlementBlock")}
+                      />
                     </p>
                     {entry.bounty && (
                       <p className="mt-2 text-sm text-zinc-400">
@@ -254,13 +363,18 @@ export default function PassportPage({
                     {entry.submission && (
                       <div className="mt-2 text-sm text-zinc-400">
                         {entry.submission.reason && (
-                          <p>
-                            Reviewer&apos;s reason: &ldquo;
-                            {entry.submission.reason}&rdquo;
+                          <p className="flex flex-wrap items-center gap-2">
+                            <span>
+                              Reviewer&apos;s reason: &ldquo;
+                              {entry.submission.reason}&rdquo;
+                            </span>
+                            <ProvenanceBadge
+                              provenance={provenanceOf("reviewerReason")}
+                            />
                           </p>
                         )}
-                        <p className="mt-1">
-                          Evidence:{" "}
+                        <p className="mt-1 flex flex-wrap items-center gap-2">
+                          <span>Evidence:</span>
                           {entry.submission.evidenceRef ? (
                             <a
                               href={entry.submission.evidenceRef}
@@ -275,11 +389,28 @@ export default function PassportPage({
                               {entry.submission.evidenceHash}
                             </span>
                           )}
+                          <ProvenanceBadge
+                            provenance={provenanceOf(
+                              entry.submission.evidenceRef
+                                ? "evidenceLink"
+                                : "evidenceHash",
+                            )}
+                          />
                         </p>
+                        {entry.submission.evidenceRef && (
+                          <p className="mt-1 text-xs text-zinc-500">
+                            A link is user-provided and does not prove
+                            completed work — the settlement above is the
+                            proof.
+                          </p>
+                        )}
                         {entry.submission.evidenceRef &&
                           entry.submission.evidenceHash && (
-                            <p className="mt-1 font-mono text-xs text-zinc-500 break-all">
-                              {entry.submission.evidenceHash}
+                            <p className="mt-1 flex flex-wrap items-center gap-2 font-mono text-xs text-zinc-500 break-all">
+                              <span>{entry.submission.evidenceHash}</span>
+                              <ProvenanceBadge
+                                provenance={provenanceOf("evidenceHash")}
+                              />
                             </p>
                           )}
                       </div>
@@ -291,7 +422,19 @@ export default function PassportPage({
           )}
 
           <div>
-            <h2 className="text-xl font-semibold">Dispute history</h2>
+            <div className="flex flex-wrap items-center gap-2">
+              <h2 className="text-xl font-semibold">Dispute history</h2>
+              <ProvenanceBadge provenance="verified" />
+            </div>
+            {verification && verification.disputes.total > 0 && (
+              <p className="mt-1 text-sm text-zinc-400">
+                {verification.disputes.total} dispute
+                {verification.disputes.total === 1 ? "" : "s"} on record:{" "}
+                {verification.disputes.overturned} overturned (the rejection
+                was wrong), {verification.disputes.upheld} upheld (the
+                rejection stands), {verification.disputes.open} still open.
+              </p>
+            )}
             {passport.disputes.length === 0 ? (
               <p className="mt-2 rounded-xl border border-dashed border-zinc-700 p-5 text-sm text-zinc-500">
                 No disputes on record for this developer. A dispute appears
@@ -305,7 +448,7 @@ export default function PassportPage({
                     key={d.id}
                     className="rounded-xl border border-amber-400/40 bg-amber-400/5 p-5"
                   >
-                    <p className="font-semibold">
+                    <p className="font-semibold break-words">
                       Dispute #{d.id} · submission #{d.submissionId} on{" "}
                       <Link
                         href={`/bounties/${d.bountyId}`}
@@ -313,14 +456,41 @@ export default function PassportPage({
                       >
                         bounty #{d.bountyId}
                       </Link>
-                      {b ? ` — ${b.title}` : ""}
+                      {b ? ` — ${b.title}` : ""}{" "}
+                      <span
+                        className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs font-medium ${
+                          d.status === "overturned"
+                            ? "border-success/40 bg-success/10 text-green-300"
+                            : d.status === "upheld"
+                              ? "border-warning/40 bg-warning/10 text-amber-300"
+                              : "border-line-strong bg-surface-raised text-zinc-200"
+                        }`}
+                      >
+                        <span aria-hidden="true">
+                          {d.status === "overturned"
+                            ? "✓"
+                            : d.status === "upheld"
+                              ? "■"
+                              : "●"}
+                        </span>
+                        {d.status === "open"
+                          ? "Open"
+                          : d.status === "overturned"
+                            ? "Overturned"
+                            : "Upheld"}
+                      </span>
                     </p>
-                    <p className="mt-1 text-sm text-zinc-400">
-                      Disputed by{" "}
-                      <span className="font-mono" title={d.disputer}>
-                        {shortAddress(d.disputer)}
-                      </span>{" "}
-                      at block {d.openedHeight}: “{d.reason}”
+                    <p className="mt-1 flex flex-wrap items-center gap-2 text-sm text-zinc-400">
+                      <span>
+                        Disputed by{" "}
+                        <span className="font-mono" title={d.disputer}>
+                          {shortAddress(d.disputer)}
+                        </span>{" "}
+                        at block {d.openedHeight}: “{d.reason}”
+                      </span>
+                      <ProvenanceBadge
+                        provenance={provenanceOf("disputeReason")}
+                      />
                     </p>
                     {s && (
                       <p className="mt-1 text-sm text-zinc-400">
@@ -328,7 +498,7 @@ export default function PassportPage({
                         {s.reason ? ` — ${s.reason}` : ""} and challenged.
                       </p>
                     )}
-                    <p className="mt-2 text-sm">
+                    <p className="mt-2 flex flex-wrap items-center gap-2 text-sm">
                       <span
                         className={
                           d.status === "overturned"
@@ -344,6 +514,9 @@ export default function PassportPage({
                             ? "Overturned — the rejection was wrong, the submission was approved"
                             : "Upheld — the rejection stands"}
                       </span>
+                      <ProvenanceBadge
+                        provenance={provenanceOf("disputeDecision")}
+                      />
                       {d.resolution && (
                         <span className="text-zinc-300">
                           {" "}

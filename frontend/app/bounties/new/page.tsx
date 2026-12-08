@@ -5,26 +5,24 @@
 "use client";
 
 import { useRouter } from "next/navigation";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import PhaseNotice from "../../components/PhaseNotice";
+import { TxStatusStepper } from "../../../src/components/TxStatusStepper";
+import { TxSummary } from "../../../src/components/TxSummary";
 import { BountyPreview, HowItWorks } from "./CreateAside";
 import { useWallet } from "../../../src/components/WalletProvider";
 import { txRpcUrl } from "../../../src/lib/config";
-import {
-  buildCreateBountyCall,
-  callRealm,
-  ensureNetwork,
-} from "../../../src/lib/adena";
+import { buildCreateBountyCall } from "../../../src/lib/adena";
+import { parseGnotAmount } from "../../../src/lib/amount";
 import {
   deadlineHeightFromDate,
   estimateBlockTimeSeconds,
   getBountyCount,
   getChainInfo,
-  gnotToUgnot,
-  pollUntil,
   actionLanded,
 } from "../../../src/lib/gno";
 import { notifyChainChanged } from "../../../src/lib/chainRefresh";
+import { buildTxSummary, useRealmCall } from "../../../src/lib/useRealmCall";
 
 const REVIEWER_RE = /^g1[0-9a-z]{38}$/;
 
@@ -51,10 +49,19 @@ export default function CreateBountyPage() {
   }, []);
   const [criteria, setCriteria] = useState("");
   const [reviewer, setReviewer] = useState("");
-  const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [txHash, setTxHash] = useState<string | null>(null);
   const [progress, setProgress] = useState<string | null>(null);
+  // Shared transaction UX (blueprint §4): preflight summary, the
+  // five tx states, duplicate-submission guard, and never a blind
+  // resubmit on a broadcast timeout.
+  const realmTx = useRealmCall();
+  // The bounty count read before the create call, so the verifying
+  // read can tell whether the bounty was created despite a wallet
+  // error. Read inside buildMessage, right before signing.
+  const beforeRef = useRef(0);
+  const txPending =
+    realmTx.state.pending || realmTx.state.phase === "preflight";
 
   async function onSubmit(e: React.FormEvent) {
     e.preventDefault();
@@ -72,13 +79,11 @@ export default function CreateBountyPage() {
     const skillList = skills.split(",").map((s) => s.trim()).filter(Boolean);
     if (skillList.length === 0) return setError("Add at least one skill.");
     if (skillList.join(", ").length > 500) return setError("Skills must be at most 500 characters in total.");
-    const budgetGnot = Number(budget);
-    if (!Number.isFinite(budgetGnot) || budgetGnot <= 0) {
-      return setError("Budget must be a positive number of GNOT.");
-    }
+    // Shared amount parsing: rejects malformed, negative, zero,
+    // over-precise and unit-suffixed budgets before anything is signed.
     let budgetUgnot: number;
     try {
-      budgetUgnot = gnotToUgnot(budgetGnot);
+      budgetUgnot = parseGnotAmount(budget).ugnot;
     } catch (err) {
       return setError(err instanceof Error ? err.message : "Invalid budget.");
     }
@@ -91,72 +96,79 @@ export default function CreateBountyPage() {
       return setError("Deadline must be at least 1 hour in the future.");
     }
 
-    setBusy(true);
-    // The pre-call count, read up front so the failure check below can
-    // tell whether the bounty was created despite a wallet error.
-    let before = 0;
-    try {
-      await ensureNetwork();
-      setProgress("Reading the current block height…");
-      const [info, blockTime] = await Promise.all([
-        getChainInfo(),
-        estimateBlockTimeSeconds(),
-      ]);
-      const deadlineHeight = deadlineHeightFromDate(
-        deadlineDate,
-        info.height,
-        blockTime,
-      );
-      before = await getBountyCount();
-      setProgress("Waiting for your signature in Adena…");
-      const message = buildCreateBountyCall(address, {
-        title: t,
-        description,
-        skills: skillList.join(", "),
-        budgetUgnot,
-        deadlineHeight,
-        criteria,
-        reviewer: reviewer.trim(),
-      });
-      const result = await callRealm(message);
-      setTxHash(result.hash);
-      setProgress("Transaction sent — waiting for the realm to record it…");
-      const after = await pollUntil(
-        () => getBountyCount(),
-        (count) => count > before,
-        { timeoutMs: 45_000, intervalMs: 2_000 },
-      );
-      if (after <= before) {
-        setError(
-          `Transaction ${result.hash} was sent but the bounty count has not moved yet — it may still be confirming. Check the marketplace in a moment.`,
-        );
-        return;
-      }
-      // The realm recorded it: announce it so the marketplace (and any
-      // other page) refetches immediately instead of showing the old list
-      // until a manual refresh.
-      notifyChainChanged();
-      router.push(`/bounties/${after}`);
-    } catch (err) {
-      // The wallet can report a rejection for a transaction that actually
-      // landed — verify against the chain before showing an error. If the
-      // bounty count moved, the bounty was created: go to it instead of
-      // reporting a failure for a bounty that exists.
-      const landed = await actionLanded(
-        () => getBountyCount(),
-        (count) => count > before,
-      );
-      if (landed) {
-        const after = await getBountyCount().catch(() => before);
-        notifyChainChanged();
-        router.push(`/bounties/${after}`);
-      } else {
-        setError(err instanceof Error ? err.message : String(err));
-      }
-    } finally {
-      setBusy(false);
-      setProgress(null);
-    }
+    // Preflight: the user confirms this summary before anything is
+    // signed. The hook then re-verifies the live account, signs, and
+    // only reports success once the realm has recorded the new bounty
+    // (bounty count moved) — never from the tx hash alone.
+    realmTx.begin(
+      buildTxSummary({
+        action: `Create bounty “${t}”`,
+        functionName: "CreateBounty",
+        amountUgnot: budgetUgnot,
+        recipient: reviewer.trim(),
+        irreversibilityNote:
+          "Creating a bounty is recorded on-chain. The bounty starts as a Draft; it must be funded before it opens for work.",
+      }),
+      {
+        buildMessage: async (caller) => {
+          setProgress("Reading the current block height…");
+          const [info, blockTime] = await Promise.all([
+            getChainInfo(),
+            estimateBlockTimeSeconds(),
+          ]);
+          const deadlineHeight = deadlineHeightFromDate(
+            deadlineDate,
+            info.height,
+            blockTime,
+          );
+          beforeRef.current = await getBountyCount();
+          return buildCreateBountyCall(caller, {
+            title: t,
+            description,
+            skills: skillList.join(", "),
+            budgetUgnot,
+            deadlineHeight,
+            criteria,
+            reviewer: reviewer.trim(),
+          });
+        },
+        // The bounty count moving is the authoritative proof the
+        // create landed — the wallet can report a rejection for a
+        // transaction that actually landed, so the count decides.
+        verifyLanded: () =>
+          actionLanded(
+            () => getBountyCount(),
+            (count) => count > beforeRef.current,
+            { timeoutMs: 45_000, intervalMs: 2_000 },
+          ),
+        onBroadcast: (hash) => setTxHash(hash),
+        onConfirmed: async () => {
+          setProgress(null);
+          // The realm recorded it: announce it so the marketplace (and
+          // any other page) refetches immediately instead of showing
+          // the old list until a manual refresh.
+          let after: number;
+          try {
+            after = await getBountyCount();
+          } catch {
+            // Created, but the new ID could not be read — say so
+            // instead of navigating to a guessed bounty.
+            setError(
+              "Bounty created — the new bounty ID could not be read just now. Check the marketplace in a moment.",
+            );
+            notifyChainChanged();
+            return;
+          }
+          notifyChainChanged();
+          router.push(`/bounties/${after}`);
+        },
+        onFailed: (msg) => {
+          setProgress(null);
+          setError(msg);
+        },
+        onUnknown: () => setProgress(null),
+      },
+    );
   }
 
   const inputCls =
@@ -229,6 +241,18 @@ export default function CreateBountyPage() {
             {error}
           </div>
         )}
+        {realmTx.state.phase === "preflight" && realmTx.state.summary && (
+          <TxSummary
+            summary={realmTx.state.summary}
+            onConfirm={() => void realmTx.confirm()}
+            onCancel={() => realmTx.cancelPreflight()}
+          />
+        )}
+        <TxStatusStepper
+          state={realmTx.state}
+          onCheckStatus={() => void realmTx.checkStatus()}
+          onDismiss={() => realmTx.reset()}
+        />
         {progress && (
           <div className="rounded-lg border border-zinc-700 bg-zinc-900 px-4 py-3 text-sm text-zinc-300">
             {progress}
@@ -250,10 +274,10 @@ export default function CreateBountyPage() {
 
         <button
           type="submit"
-          disabled={busy || walletStatus !== "connected"}
+          disabled={txPending || walletStatus !== "connected"}
           className="mt-2 rounded-lg bg-emerald-500 px-5 py-2.5 font-medium text-emerald-950 hover:bg-emerald-400 disabled:cursor-not-allowed disabled:bg-zinc-700 disabled:text-zinc-400"
         >
-          {busy ? "Working…" : "Create bounty on-chain"}
+          {realmTx.state.pending ? "Working…" : "Create bounty on-chain"}
         </button>
         <p className="text-xs text-zinc-500">
           Creating a bounty costs gas plus a storage deposit, charged from

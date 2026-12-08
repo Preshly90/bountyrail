@@ -14,10 +14,38 @@
   --color-foreground: var(--foreground);
   --font-sans: var(--font-geist-sans);
   --font-mono: var(--font-geist-mono);
+
+  /* §7 design tokens. Values match the zinc/emerald palette the app
+     already uses, so existing pages keep their look; new and touched
+     pages use these token utilities (bg-surface, border-line,
+     text-accent-strong, …) instead of re-picking shades per page. */
+  --color-surface: #18181b; /* zinc-900 — cards, panels */
+  --color-surface-raised: #27272a; /* zinc-800 — chips, raised controls */
+  --color-line: #27272a; /* zinc-800 — card borders */
+  --color-line-strong: #3f3f46; /* zinc-700 — input borders */
+  --color-accent: #10b981; /* emerald-500 — primary actions */
+  --color-accent-strong: #34d399; /* emerald-400 — links, highlights */
+  --color-accent-ink: #022c22; /* emerald-950 — text on accent fills */
+  --color-success: #22c55e; /* green-500 */
+  --color-warning: #fbbf24; /* amber-400 */
+  --color-danger: #f87171; /* red-400 */
+  --color-muted: #a1a1aa; /* zinc-400 — secondary text */
+  --color-faint: #71717a; /* zinc-500 — tertiary text */
+  --radius-card: 0.75rem;
+  --radius-chip: 9999px;
 }
 
 body {
   background: var(--background);
   color: var(--foreground);
   font-family: Arial, Helvetica, sans-serif;
+}
+
+/* A11y basics (§7): a visible focus ring everywhere, in the base layer
+   so Tailwind utilities still win where a component overrides it. */
+@layer base {
+  :focus-visible {
+    outline: 2px solid var(--color-accent-strong);
+    outline-offset: 2px;
+  }
 }

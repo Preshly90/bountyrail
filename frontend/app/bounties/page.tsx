@@ -7,6 +7,12 @@
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import PhaseNotice from "../components/PhaseNotice";
+import { FilterBar } from "../../src/components/FilterBar";
+import {
+  EmptyState,
+  ErrorState,
+  SkeletonCard,
+} from "../../src/components/SharedUi";
 import { GNO_CHAIN_ID, GNO_RPC_URL, REALM_PATH, realmWebUrl } from "../../src/lib/config";
 import {
   RealmNotDeployedError,
@@ -17,19 +23,12 @@ import {
   listBounties,
   type Bounty,
 } from "../../src/lib/gno";
+import {
+  DEFAULT_BOUNTY_FILTERS,
+  applyBountyFilters,
+  type BountyFilters,
+} from "../../src/lib/bountyFilters";
 import { useChainRefresh } from "../../src/lib/chainRefresh";
-
-const STATUS_LABELS = [
-  "all",
-  "draft",
-  "funded",
-  "open",
-  "submitted",
-  "approved",
-  "paid",
-  "closed",
-  "disputed",
-] as const;
 
 function statusBadge(status: Bounty["status"]) {
   const colors: Record<Bounty["status"], string> = {
@@ -51,8 +50,7 @@ export default function BountiesPage() {
   const [notDeployed, setNotDeployed] = useState(false);
   const [chainHeight, setChainHeight] = useState<number | null>(null);
   const [blockTime, setBlockTime] = useState(3.4);
-  const [query, setQuery] = useState("");
-  const [status, setStatus] = useState<string>("all");
+  const [filters, setFilters] = useState<BountyFilters>(DEFAULT_BOUNTY_FILTERS);
 
   const load = useCallback(async () => {
     setError(null);
@@ -87,19 +85,12 @@ export default function BountiesPage() {
     void Promise.resolve().then(() => void load());
   }, [load, refreshToken]);
 
-  const filtered = useMemo(() => {
-    if (!bounties) return [];
-    const q = query.trim().toLowerCase();
-    return bounties.filter((b) => {
-      if (status !== "all" && b.status !== status) return false;
-      if (!q) return true;
-      return (
-        b.title.toLowerCase().includes(q) ||
-        b.description.toLowerCase().includes(q) ||
-        b.skills.some((s) => s.toLowerCase().includes(q))
-      );
-    });
-  }, [bounties, query, status]);
+  // Search, status filter and sort are client-side over the
+  // already-loaded list — no extra realm reads per keystroke.
+  const filtered = useMemo(
+    () => (bounties ? applyBountyFilters(bounties, filters) : []),
+    [bounties, filters],
+  );
 
   const deadlineLabel = (b: Bounty) => {
     if (chainHeight === null) return `block ${b.deadlineHeight}`;
@@ -118,31 +109,18 @@ export default function BountiesPage() {
         </div>
         <Link
           href="/bounties/new"
-          className="rounded-lg bg-emerald-500 px-4 py-2 text-sm font-medium text-emerald-950 hover:bg-emerald-400"
+          className="inline-flex min-h-11 items-center rounded-lg bg-emerald-500 px-4 py-2 text-sm font-medium text-emerald-950 hover:bg-emerald-400"
         >
           + Create bounty
         </Link>
       </div>
 
-      <div className="flex flex-wrap gap-3">
-        <input
-          value={query}
-          onChange={(e) => setQuery(e.target.value)}
-          placeholder="Search bounties…"
-          className="min-w-56 flex-1 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm outline-none placeholder:text-zinc-500 focus:border-emerald-500"
-        />
-        <select
-          value={status}
-          onChange={(e) => setStatus(e.target.value)}
-          className="rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-sm"
-        >
-          {STATUS_LABELS.map((s) => (
-            <option key={s} value={s}>
-              {s === "all" ? "All statuses" : s[0].toUpperCase() + s.slice(1)}
-            </option>
-          ))}
-        </select>
-      </div>
+      <FilterBar
+        filters={filters}
+        onChange={setFilters}
+        resultCount={bounties === null ? null : filtered.length}
+        totalCount={bounties === null ? null : bounties.length}
+      />
 
       {notDeployed && (
         <div className="rounded-lg border border-amber-400/40 bg-amber-400/10 px-4 py-3 text-sm text-amber-200">
@@ -155,37 +133,30 @@ export default function BountiesPage() {
       )}
 
       {error && (
-        <div className="rounded-lg border border-red-400/40 bg-red-400/10 px-4 py-3 text-sm text-red-200">
-          Could not read the realm: {error}{" "}
-          <button onClick={() => void load()} className="underline">
-            Retry
-          </button>
-        </div>
+        <ErrorState
+          message={`Could not read the realm: ${error}`}
+          onRetry={() => void load()}
+        />
       )}
 
       {bounties === null && !error && !notDeployed && (
         <div className="grid gap-4 md:grid-cols-2">
           {[0, 1].map((i) => (
-            <div
-              key={i}
-              className="animate-pulse rounded-xl border border-zinc-800 bg-zinc-900/60 p-5"
-            >
-              <div className="h-5 w-3/4 rounded bg-zinc-800" />
-              <div className="mt-3 h-4 w-1/2 rounded bg-zinc-800" />
-              <div className="mt-4 h-4 w-1/4 rounded bg-zinc-800" />
-            </div>
+            <SkeletonCard key={i} />
           ))}
         </div>
       )}
 
       {bounties !== null && bounties.length === 0 && !notDeployed && (
-        <div className="rounded-xl border border-dashed border-zinc-700 p-8 text-center text-sm text-zinc-500">
-          No bounties on-chain yet.{" "}
-          <Link href="/bounties/new" className="text-emerald-400 underline">
-            Create the first one
-          </Link>
-          .
-        </div>
+        <EmptyState
+          action={
+            <Link href="/bounties/new" className="text-emerald-400 underline">
+              Create the first one
+            </Link>
+          }
+        >
+          No bounties on-chain yet.
+        </EmptyState>
       )}
 
       {filtered.length > 0 && (
@@ -196,7 +167,7 @@ export default function BountiesPage() {
               className="rounded-xl border border-zinc-800 bg-zinc-900/60 p-5"
             >
               <div className="flex items-start justify-between gap-3">
-                <h2 className="font-semibold leading-snug">{b.title}</h2>
+                <h2 className="min-w-0 font-semibold leading-snug break-words">{b.title}</h2>
                 <span
                   className={`shrink-0 rounded-full px-2.5 py-0.5 text-xs font-medium ${statusBadge(b.status)}`}
                 >
@@ -236,9 +207,19 @@ export default function BountiesPage() {
       )}
 
       {bounties !== null && bounties.length > 0 && filtered.length === 0 && (
-        <div className="rounded-xl border border-dashed border-zinc-700 p-8 text-center text-sm text-zinc-500">
+        <EmptyState
+          action={
+            <button
+              type="button"
+              onClick={() => setFilters(DEFAULT_BOUNTY_FILTERS)}
+              className="min-h-11 font-medium text-emerald-400 underline"
+            >
+              Clear all filters
+            </button>
+          }
+        >
           No bounties match these filters.
-        </div>
+        </EmptyState>
       )}
 
       <p className="text-xs text-zinc-500">

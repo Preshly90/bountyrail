@@ -12,6 +12,7 @@ import (
 
 	"chain"
 	"chain/banker"
+	"chain/runtime"
 )
 
 var (
@@ -1349,5 +1350,272 @@ func TestInputBoundsEnforcedOnChain(t *testing.T) {
 	}
 	if _, err := openDispute(dev, sid, long); err != errInputTooLong {
 		t.Fatalf("dispute reason 1001 chars: expected errInputTooLong, got %v", err)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// §6 audit additions — cases found missing when the 44 existing tests
+// were audited against the blueprint §6 checklist. Each test below
+// covers a caller/function pair, state transition or input bound no
+// earlier test exercised.
+// ---------------------------------------------------------------------------
+
+// TestReleaseRewardAnyCallerMayTrigger proves the deliberate design
+// choice in releaseReward: anyone may trigger the payout — the payment
+// can only ever go to the submission's developer, and the settlement
+// record makes a second release impossible — so there is no caller
+// check to bypass. A bystander triggers it through the crossing entry
+// point and the developer is still the only one paid.
+func TestReleaseRewardAnyCallerMayTrigger(cur realm, t *testing.T) {
+	resetState()
+	sid := mustSubmitApproved(t, mustCreate(t, owner))
+	realmAddr := chain.PackageAddress("gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2")
+	testing.IssueCoins(realmAddr, exactFunding())
+	rb := banker.NewReadonlyBanker()
+	devBefore := rb.GetCoin(dev, "ugnot")
+	otherBefore := rb.GetCoin(other, "ugnot")
+	// The trigger comes from a bystander: not the owner, the reviewer
+	// or the developer.
+	testing.SetRealm(testing.NewUserRealm(other))
+	func(cur realm) {
+		ReleaseReward(cur, sid)
+	}(cross(cur))
+	if rb.GetCoin(dev, "ugnot") != devBefore+1000000 {
+		t.Fatalf("developer was not paid exactly the budget")
+	}
+	if rb.GetCoin(other, "ugnot") != otherBefore {
+		t.Fatalf("triggering the release paid the caller")
+	}
+	if b := GetBounty(1); b.Status != StatusPaid {
+		t.Fatalf("expected Paid, got %s", b.Status)
+	}
+}
+
+// TestFundBountyRejectsMaketxRunEphemeral is the sharp half of the
+// payment guard: a `gnokey maketx run` ephemeral realm satisfies
+// IsUser() — it is a user-run context — but it is NOT a direct EOA
+// call, so IsUserCall() is false and the funding guard must refuse it.
+// An IsUser() guard would pass it and let the script consume the
+// origin-send envelope before calling us (see the package comment and
+// gno-security-guide §5.5). The ephemeral caller shape is expressed
+// with runtime.NewRealm + SetRealm: NewCodeRealm only accepts published
+// realm paths and NewUserRealm has an empty pkgPath, so neither can
+// express the ephemeral caller.
+func TestFundBountyRejectsMaketxRunEphemeral(cur realm, t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	testing.SetOriginSend(exactFunding())
+	ephemeral := runtime.NewRealm(owner, "gno.land/e/"+owner.String()+"/run")
+	if !ephemeral.IsUser() {
+		t.Fatalf("test setup: ephemeral caller must satisfy IsUser()")
+	}
+	if ephemeral.IsUserCall() {
+		t.Fatalf("test setup: ephemeral caller must not satisfy IsUserCall()")
+	}
+	testing.SetRealm(ephemeral)
+	r := revive(func() {
+		func(cur realm) {
+			FundBounty(cur, id)
+		}(cross(cur))
+	})
+	if r == nil {
+		t.Fatalf("funding via a maketx-run ephemeral realm must fail")
+	}
+	if r != errNotEOA {
+		t.Fatalf("expected errNotEOA, got %v", r)
+	}
+	if b := GetBounty(id); b.Status != StatusDraft || b.FundedAmount != 0 {
+		t.Fatalf("rejected funding changed the bounty state: %+v", b)
+	}
+}
+
+// TestRefundBlockedWhileDisputed proves the refund side of the dispute
+// lock (blueprint §6): while a dispute is open the escrow is frozen —
+// the owner cannot pull it back out from under the dispute — and once
+// the dispute is upheld the refund path reopens, because no payout is
+// owed anymore.
+func TestRefundBlockedWhileDisputed(cur realm, t *testing.T) {
+	resetState()
+	testing.SetRealm(testing.NewUserRealm(owner))
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid := mustReject(t, id, dev)
+	realmAddr := chain.PackageAddress("gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2")
+	testing.IssueCoins(realmAddr, exactFunding())
+	did, err := openDispute(dev, sid, "the reviewer missed the README")
+	if err != nil {
+		t.Fatalf("openDispute failed: %v", err)
+	}
+	var rerr error
+	func(cur realm) {
+		rerr = refundBounty(cur, id)
+	}(cross(cur))
+	if rerr != errBadStatus {
+		t.Fatalf("refund during dispute: expected errBadStatus, got %v", rerr)
+	}
+	if b := GetBounty(id); b.Status != StatusDisputed || b.FundedAmount != 1000000 {
+		t.Fatalf("refused refund changed the bounty: %+v", b)
+	}
+	// Uphold the rejection: no submission is pending or approved, so
+	// the refund is allowed again and returns the escrow exactly.
+	if err := resolveDispute(owner, did, false, "rejection was correct"); err != nil {
+		t.Fatalf("resolve (uphold) failed: %v", err)
+	}
+	rb := banker.NewReadonlyBanker()
+	ownerBefore := rb.GetCoin(owner, "ugnot")
+	testing.SetRealm(testing.NewUserRealm(owner))
+	func(cur realm) {
+		rerr = refundBounty(cur, id)
+	}(cross(cur))
+	if rerr != nil {
+		t.Fatalf("refund after dispute resolved failed: %v", rerr)
+	}
+	if rb.GetCoin(owner, "ugnot") != ownerBefore+1000000 {
+		t.Fatalf("owner was not refunded exactly the budget")
+	}
+	if b := GetBounty(id); b.Status != StatusClosed || b.FundedAmount != 0 {
+		t.Fatalf("expected Closed with zero escrow, got %+v", b)
+	}
+}
+
+// TestSubmitRefusesClosedAndPaidBounty covers the two terminal bounty
+// states the submit gate must refuse: Closed (escrow refunded, work
+// over) and Paid (winner settled). Draft and expired are covered by
+// TestSubmitRequiresOpenBounty and TestSubmitRefusesExpiredBounty.
+func TestSubmitRefusesClosedAndPaidBounty(cur realm, t *testing.T) {
+	resetState()
+	// Closed: a draft bounty closed by its owner takes no more work.
+	id := mustCreate(t, owner)
+	if err := closeBounty(owner, id); err != nil {
+		t.Fatalf("close failed: %v", err)
+	}
+	if _, err := submitContribution(dev, id, "hash", "ref"); err != errNotOpen {
+		t.Fatalf("submit to Closed bounty: expected errNotOpen, got %v", err)
+	}
+	// Paid: a settled bounty takes no more work either.
+	testing.SetRealm(testing.NewUserRealm(owner))
+	sid := mustSubmitApproved(t, mustCreate(t, owner))
+	testing.IssueCoins(cur.Address(), exactFunding())
+	if err := releaseReward(cur, sid); err != nil {
+		t.Fatalf("release failed: %v", err)
+	}
+	if b := GetBounty(2); b.Status != StatusPaid {
+		t.Fatalf("expected bounty Paid, got %s", b.Status)
+	}
+	if _, err := submitContribution(dev, 2, "hash", "ref"); err != errNotOpen {
+		t.Fatalf("submit to Paid bounty: expected errNotOpen, got %v", err)
+	}
+	if len(submissions) != 1 {
+		t.Fatalf("refused submits recorded submissions: %d", len(submissions))
+	}
+}
+
+// TestDecideNonPendingSubmissionRefused covers the decision gates on
+// submissions that are no longer pending: a rejected submission cannot
+// be approved or rejected again, an approved one cannot be rejected,
+// and a rejected submission can never be released.
+func TestDecideNonPendingSubmissionRefused(cur realm, t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid, err := submitContribution(dev, id, "bafyexample", "https://example.com/pr/1")
+	if err != nil {
+		t.Fatalf("submit failed: %v", err)
+	}
+	if err := rejectContribution(reviewer, sid, "does not meet criteria"); err != nil {
+		t.Fatalf("reject failed: %v", err)
+	}
+	if err := approveContribution(reviewer, sid, "changed my mind"); err != errBadStatus {
+		t.Fatalf("approve rejected submission: expected errBadStatus, got %v", err)
+	}
+	if err := rejectContribution(reviewer, sid, "still no"); err != errBadStatus {
+		t.Fatalf("reject rejected submission: expected errBadStatus, got %v", err)
+	}
+	if err := releaseReward(cur, sid); err != errNotApproved {
+		t.Fatalf("release rejected submission: expected errNotApproved, got %v", err)
+	}
+	if s := GetSubmission(sid); s.Status != SubRejected {
+		t.Fatalf("refused decisions changed the submission: %+v", s)
+	}
+	// An approved submission cannot be rejected afterwards.
+	sid2 := mustSubmitApproved(t, mustCreate(t, owner))
+	if err := rejectContribution(reviewer, sid2, "too late"); err != errBadStatus {
+		t.Fatalf("reject approved submission: expected errBadStatus, got %v", err)
+	}
+	if s := GetSubmission(sid2); s.Status != SubApproved {
+		t.Fatalf("refused rejection changed the submission: %+v", s)
+	}
+}
+
+// TestCreateCriteriaBound covers the one create-time length bound
+// TestInputBoundsEnforcedOnChain does not exercise: criteria is capped
+// at 5000 characters like the description.
+func TestCreateCriteriaBound(t *testing.T) {
+	resetState()
+	if _, err := createBounty(owner, "t", "d", "Gno", 100, futureHeight, strings.Repeat("c", 5001), reviewer); err != errInputTooLong {
+		t.Fatalf("criteria 5001 chars: expected errInputTooLong, got %v", err)
+	}
+	if _, err := createBounty(owner, "t", "d", "Gno", 100, futureHeight, strings.Repeat("c", 5000), reviewer); err != nil {
+		t.Fatalf("criteria at 5000: expected success, got %v", err)
+	}
+	if GetBountyCount() != 1 {
+		t.Fatalf("refused create recorded a bounty: %d", GetBountyCount())
+	}
+}
+
+// TestUpdateInputBoundsEnforced covers the update-time length bounds:
+// updateBounty has its own check, so the create-time tests do not cover
+// it. Title 200, description 5000, criteria 5000; skills is covered by
+// TestSkillsLengthBound.
+func TestUpdateInputBoundsEnforced(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	if err := updateBounty(owner, id, strings.Repeat("t", 201), "d", "Gno", "c", futureHeight); err != errInputTooLong {
+		t.Fatalf("update title 201 chars: expected errInputTooLong, got %v", err)
+	}
+	if err := updateBounty(owner, id, "t", strings.Repeat("d", 5001), "Gno", "c", futureHeight); err != errInputTooLong {
+		t.Fatalf("update description 5001 chars: expected errInputTooLong, got %v", err)
+	}
+	if err := updateBounty(owner, id, "t", "d", "Gno", strings.Repeat("c", 5001), futureHeight); err != errInputTooLong {
+		t.Fatalf("update criteria 5001 chars: expected errInputTooLong, got %v", err)
+	}
+	if b := GetBounty(id); b.Title != "Fix docs" || b.Description != "Fix the README" || b.Criteria != "README renders" {
+		t.Fatalf("refused update changed the bounty: %+v", b)
+	}
+	// Boundary values succeed.
+	if err := updateBounty(owner, id, strings.Repeat("t", 200), strings.Repeat("d", 5000), "Gno", strings.Repeat("c", 5000), futureHeight); err != nil {
+		t.Fatalf("update at the caps: expected success, got %v", err)
+	}
+}
+
+// TestResolveReasonValidation covers the resolve-time reason bounds:
+// resolveDispute requires a non-empty reason and caps it at 1000
+// characters, like the approve/reject/dispute reasons — but neither
+// check was exercised before. A refused resolution leaves the dispute
+// open.
+func TestResolveReasonValidation(t *testing.T) {
+	resetState()
+	id := mustCreate(t, owner)
+	fundAndOpen(t, id)
+	sid := mustReject(t, id, dev)
+	did, err := openDispute(dev, sid, "not fair")
+	if err != nil {
+		t.Fatalf("openDispute failed: %v", err)
+	}
+	if err := resolveDispute(owner, did, false, "   "); err != errEmptyReason {
+		t.Fatalf("empty resolve reason: expected errEmptyReason, got %v", err)
+	}
+	if err := resolveDispute(owner, did, false, strings.Repeat("x", 1001)); err != errInputTooLong {
+		t.Fatalf("overlong resolve reason: expected errInputTooLong, got %v", err)
+	}
+	if d := GetDispute(did); d.Status != DisputeOpen {
+		t.Fatalf("refused resolution changed the dispute: %+v", d)
+	}
+	// A reason at exactly the 1000-character cap resolves the dispute.
+	if err := resolveDispute(owner, did, false, strings.Repeat("x", 1000)); err != nil {
+		t.Fatalf("resolve with 1000-char reason failed: %v", err)
+	}
+	if d := GetDispute(did); d.Status != DisputeUpheld {
+		t.Fatalf("expected dispute upheld, got %s", d.Status)
 	}
 }
