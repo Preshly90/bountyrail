@@ -13,7 +13,9 @@ import {
   GAS_WANTED,
   connectWallet,
   describeWalletFailure,
+  isAdenaInstalled,
   isWalletRejection,
+  waitForAdenaInstalled,
   buildCloseBountyCall,
   buildCreateBountyCall,
   buildFundBountyCall,
@@ -255,4 +257,74 @@ test("buildResolveDisputeCall carries the dispute id, boolean and reason", () =>
   assert.equal(v2.func, "ResolveDispute");
   assert.deepEqual(v2.args, ["2", "true", "work does meet the criteria after all"]);
   assert.equal(v2.send, "");
+});
+
+// ---------------------------------------------------------------------------
+// Provider detection (regression: 2026-12-08 Mises late injection).
+//
+// Mises Browser injects `window.adena` asynchronously after page load.
+// The blueprint upgrade decided "not installed" from a single
+// mount-time read, so the header showed "Get Adena" on a phone that
+// had Adena. Detection must wait out a grace window instead.
+// ---------------------------------------------------------------------------
+
+interface FakeWindow {
+  adena?: unknown;
+  setInterval: typeof setInterval;
+  clearInterval: typeof clearInterval;
+  setTimeout: typeof setTimeout;
+  clearTimeout: typeof clearTimeout;
+}
+
+/** Install a fake `window` with a controllable `adena` slot. */
+function installFakeWindow(t: { after: (fn: () => void) => void }): FakeWindow {
+  const fake: FakeWindow = {
+    adena: undefined,
+    setInterval: globalThis.setInterval.bind(globalThis),
+    clearInterval: globalThis.clearInterval.bind(globalThis),
+    setTimeout: globalThis.setTimeout.bind(globalThis),
+    clearTimeout: globalThis.clearTimeout.bind(globalThis),
+  };
+  (globalThis as unknown as { window: FakeWindow }).window = fake;
+  t.after(() => {
+    delete (globalThis as unknown as { window?: FakeWindow }).window;
+  });
+  return fake;
+}
+
+test("isAdenaInstalled reads window.adena live, not once at import", (t) => {
+  const fake = installFakeWindow(t);
+  assert.equal(isAdenaInstalled(), false, "absent provider must read false");
+  fake.adena = {};
+  assert.equal(isAdenaInstalled(), true, "injected provider must read true");
+  fake.adena = undefined;
+  assert.equal(isAdenaInstalled(), false, "removed provider must read false again");
+});
+
+test("waitForAdenaInstalled resolves true immediately when already installed", async (t) => {
+  const fake = installFakeWindow(t);
+  fake.adena = {};
+  assert.equal(await waitForAdenaInstalled(1000, 10), true);
+});
+
+test("waitForAdenaInstalled resolves true when the provider appears mid-wait (late injection)", async (t) => {
+  const fake = installFakeWindow(t);
+  // Mises case: no provider at load, injected ~30ms later.
+  globalThis.setTimeout(() => {
+    fake.adena = {};
+  }, 30);
+  assert.equal(await waitForAdenaInstalled(1000, 10), true);
+});
+
+test("waitForAdenaInstalled resolves false when the provider never appears", async (t) => {
+  installFakeWindow(t);
+  assert.equal(await waitForAdenaInstalled(50, 10), false);
+});
+
+test("waitForAdenaInstalled resolves false when aborted", async (t) => {
+  installFakeWindow(t);
+  const abort = new AbortController();
+  const result = waitForAdenaInstalled(5000, 10, abort.signal);
+  abort.abort();
+  assert.equal(await result, false);
 });

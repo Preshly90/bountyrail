@@ -100,6 +100,49 @@ export function isAdenaInstalled(): boolean {
   );
 }
 
+/**
+ * Wait for the Adena provider to appear, polling `isAdenaInstalled()`.
+ *
+ * Why this exists: Mises Browser injects `window.adena` asynchronously
+ * after page load, so a single check at mount can run before the
+ * provider exists and wrongly conclude it is absent (that is what the
+ * 2026-12-08 regression did — the header showed "Get Adena" on a phone
+ * that had Adena). Callers must not decide "not installed" from one
+ * mount-time read; they wait out a grace window first.
+ *
+ * Resolves `true` the moment the provider is present, `false` when
+ * `timeoutMs` elapses with no provider, and `false` immediately when
+ * aborted via `signal` (or when there is no `window` at all, e.g. SSR).
+ * Never throws and never opens a popup.
+ */
+export function waitForAdenaInstalled(
+  timeoutMs = 10_000,
+  intervalMs = 250,
+  signal?: AbortSignal,
+): Promise<boolean> {
+  if (typeof window === "undefined") return Promise.resolve(false);
+  if (isAdenaInstalled()) return Promise.resolve(true);
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const settle = (value: boolean) => {
+      if (settled) return;
+      settled = true;
+      window.clearInterval(timer);
+      window.clearTimeout(deadline);
+      resolve(value);
+    };
+    const timer = window.setInterval(() => {
+      if (isAdenaInstalled()) settle(true);
+    }, intervalMs);
+    const deadline = window.setTimeout(() => settle(false), timeoutMs);
+    signal?.addEventListener(
+      "abort",
+      () => settle(false),
+      { once: true },
+    );
+  });
+}
+
 let sdk: AdenaSDK | null = null;
 
 export function getSdk(): AdenaSDK {

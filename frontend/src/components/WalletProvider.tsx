@@ -23,7 +23,7 @@ import {
   useState,
   type ReactNode,
 } from "react";
-import { getWalletSession, isAdenaInstalled } from "../lib/adena";
+import { getWalletSession, isAdenaInstalled, waitForAdenaInstalled } from "../lib/adena";
 import { GNO_CHAIN_ID } from "../lib/config";
 import {
   DISCONNECT_NOTE,
@@ -69,17 +69,40 @@ const INITIAL_SESSION: WalletSessionState = {
   lastVerifiedAt: null,
 };
 
+/** Grace window for late provider injection (Mises injects `window.adena`
+ * asynchronously after load — see waitForAdenaInstalled). Only after this
+ * window elapses with no provider do we conclude "not installed". */
+const DETECTION_TIMEOUT_MS = 10_000;
+const DETECTION_INTERVAL_MS = 250;
+
 export function WalletProvider({ children }: { children: ReactNode }) {
+  /**
+   * `null` = still watching for the provider (do NOT show "Get Adena"
+   * yet); `true` = detected; `false` = grace window elapsed, absent.
+   * The pre-upgrade bug was deciding this once at mount: on Mises the
+   * provider is injected after React mounts, so the mount-time read
+   * returned false and the app showed "Get Adena" forever on a phone
+   * that had Adena installed.
+   */
   const [installed, setInstalled] = useState<boolean | null>(null);
   const [session, setSession] = useState<WalletSessionState>(INITIAL_SESSION);
   const restored = useRef(false);
+  const wired = useRef(false);
+  const unsubscribeRef = useRef<(() => void) | null>(null);
 
-  useEffect(() => {
-    const hasExtension = isAdenaInstalled();
-    setInstalled(hasExtension);
-    if (!hasExtension) return;
+  /**
+   * Wire the session controller into React (subscribe, change listeners,
+   * focus reconciliation, one silent restore). Runs once, the first
+   * time the provider is detected — at mount, on a later poll tick, on
+   * a focus return, or at connect-tap time.
+   */
+  const wireUp = useCallback(() => {
+    if (wired.current) return;
+    wired.current = true;
     const controller = getWalletSession();
-    const unsubscribe = controller.subscribe((next) => setSession({ ...next }));
+    unsubscribeRef.current = controller.subscribe((next) =>
+      setSession({ ...next }),
+    );
     setSession({ ...controller.getState() });
     controller.attachChangeListeners();
     controller.startFocusReconciliation();
@@ -90,19 +113,89 @@ export function WalletProvider({ children }: { children: ReactNode }) {
       restored.current = true;
       controller.restore().catch(() => undefined);
     }
-    return () => {
-      unsubscribe();
-      controller.stopFocusReconciliation();
-    };
   }, []);
+
+  useEffect(() => {
+    let cancelled = false;
+    const abort = new AbortController();
+
+    // Re-check right now (used by the poll path, focus and visibility
+    // returns, and the mount check): if the provider has appeared,
+    // record it and wire the controller up.
+    const checkNow = () => {
+      if (cancelled) return;
+      if (isAdenaInstalled()) {
+        setInstalled(true);
+        wireUp();
+        abort.abort();
+      }
+    };
+
+    // Immediate check first — Mises usually injects before mount, and
+    // the late-injection path below only matters when it has not yet.
+    checkNow();
+    if (isAdenaInstalled()) {
+      return () => {
+        cancelled = true;
+        abort.abort();
+        if (wired.current) {
+          unsubscribeRef.current?.();
+          getWalletSession().stopFocusReconciliation();
+        }
+      };
+    }
+
+    // Not present yet — keep watching for the grace window: poll, and
+    // re-check immediately on focus / visibility return (the provider
+    // can appear while the tab is in the background). The focus and
+    // visibility listeners stay for the provider's lifetime, so a
+    // provider that appears even after the grace window (e.g. the user
+    // unlocks the wallet in another tab and returns) is still picked
+    // up instead of leaving "Get Adena" stuck on screen.
+    window.addEventListener("focus", checkNow);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") checkNow();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    void waitForAdenaInstalled(
+      DETECTION_TIMEOUT_MS,
+      DETECTION_INTERVAL_MS,
+      abort.signal,
+    ).then((found) => {
+      if (cancelled) return;
+      if (found) {
+        setInstalled(true);
+        wireUp();
+      } else {
+        // Grace window elapsed with no provider: conclude absent.
+        setInstalled(false);
+      }
+    });
+
+    return () => {
+      cancelled = true;
+      abort.abort();
+      window.removeEventListener("focus", checkNow);
+      document.removeEventListener("visibilitychange", onVisibility);
+      if (wired.current) {
+        unsubscribeRef.current?.();
+        getWalletSession().stopFocusReconciliation();
+      }
+    };
+  }, [wireUp]);
 
   const status: WalletStatus =
     installed === false ? "unavailable" : session.status;
 
   const connect = useCallback(async () => {
+    // Live re-check at tap time (never the mount-time verdict): the
+    // provider may have appeared after the grace window, and the
+    // button must work then. Wire the controller first if detection
+    // only just happened, so the session state mirrors the connect.
     if (!isAdenaInstalled()) return;
+    wireUp();
     await getWalletSession().connect().catch(() => undefined);
-  }, []);
+  }, [wireUp]);
 
   const disconnect = useCallback(() => {
     getWalletSession().disconnect();
