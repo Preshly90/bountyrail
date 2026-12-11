@@ -1,13 +1,14 @@
 # BountyRail — DoraHacks submission draft (Gnome Tavern Hackathon)
 
-Status: **DRAFT — prepared 2026-12-05, updated 2026-12-08, not yet submitted.** The realm is
+Status: **DRAFT — prepared 2026-12-05, updated 2026-12-11, not yet submitted.** The realm is
 proven live on local gnodev (Phases 1–8) and **DEPLOYED to Onyx testnet
 2026-12-05 ~22:26 WAT** — `gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2`,
 redeployed 2026-12-05 ~23:59 WAT with the post-deploy review fixes, tx
 `2nbz96bDZ5PXazwb9flr0hz9dPg+ek2QWLIp4MR4BHs=` (height 1,652,964,
 gas used 116,242,966, `success:true`). The frontend is **LIVE** at
-https://bountyrail-preshly90s-projects.vercel.app (commit `e99c04e9`,
-2026-12-08 blueprint upgrades). The full lifecycle was proven on Onyx
+https://bountyrail-preshly90s-projects.vercel.app (HEAD `60e5343e`,
+2026-12-08 blueprint upgrades + Adena regression fix; re-verified live
+2026-12-11). The full lifecycle was proven on Onyx
 2026-12-06 and **re-verified 2026-12-08** (new bounties #4 happy path
 and #5 dispute path, settlements #3/#4, exact 1,000,000 ugnot each).
 The demo video is being re-recorded against the upgraded UI; the
@@ -59,7 +60,7 @@ The frontend makes it usable; it cannot override it.
 
 ## What is proven live
 
-- Gno realm tests **52/52**, frontend tests **133/133**, TypeScript and
+- Gno realm tests **52/52**, frontend tests **138/138**, TypeScript and
   lint clean, production build passes (13 routes).
 - Full bounty-to-payment cycles proven **on Onyx testnet** (not just
   local gnodev): 2026-12-06 Bounty #2 happy path (5 GNOT paid) and
@@ -76,12 +77,14 @@ The frontend makes it usable; it cannot override it.
   `overturned`). Live counts: 5 bounties (4 paid, 1 open), 4
   submissions, 4 settlements, 2 disputes; dev-2 Passport 4 completed
   / 10,000,000 ugnot earned.
-- 2026-12-08 blueprint upgrades (commit `e99c04e9`): wallet session
-  controller (9-state model, establish timeout, single-flight,
-  account+network re-fetch), typed RPC outcomes with no catch-to-empty,
-  transaction preflight + status stepper with paid-only-on-settlement,
-  UI polish (dashboard cards, filters, lifecycle timeline) and Passport
-  provenance labels — all verified live on the production alias.
+- 2026-12-08 blueprint upgrades (commit `e99c04e9`, in HEAD
+  `60e5343e`): wallet session controller (9-state model, establish
+  timeout, single-flight, account+network re-fetch), typed RPC
+  outcomes with no catch-to-empty, transaction preflight + status
+  stepper with paid-only-on-settlement, UI polish (dashboard cards,
+  filters, lifecycle timeline) and Passport provenance labels — all
+  verified live on the production alias, and re-tested 2026-12-11
+  (realm 52/52, frontend 138/138, lint clean, live realm unchanged).
 - The blueprint §9 security matrix re-run live against the current
   realm: **20/20 expected refusals, 0 failures** (non-owner
   update/close, unauthorized approve/reject, submissions to
@@ -111,15 +114,18 @@ The frontend makes it usable; it cannot override it.
 - Gas grows ~164,000 per existing bounty (single backing array);
   the 20M cap covers roughly the first 100 bounties. A map-keyed
   store is the documented fix past a few hundred.
+- Onyx testnet RPC availability can lag: during a ~10-minute
+  catching-up window on 2026-12-11 the public RPC refused queries.
+  The app surfaces an honest error in that case, never empty data.
 ```
 
 ## Links
 
 | Field | Value | Status |
 |---|---|---|
-| Public repo | https://github.com/Preshly90/bountyrail | ✅ Live (public, MIT), HEAD `e99c04e9` |
-| Live deployment (Onyx testnet) | `https://latest.testnets.gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2` | ✅ Live — redeployed 2026-12-05 ~23:59 WAT with the review fixes, tx `2nbz96bDZ5PXazwb9flr0hz9dPg+ek2QWLIp4MR4BHs=` (height 1,652,964, gas 116,242,966, `success:true`); GetBountyCount = 0 at deploy; 5 bounties / 4 settlements as of 2026-12-08 |
-| Frontend demo | `https://bountyrail-preshly90s-projects.vercel.app` | ✅ Live — commit `e99c04e9` (2026-12-08 blueprint upgrades), verified live 2026-12-08 |
+| Public repo | https://github.com/Preshly90/bountyrail | ✅ Live (public, MIT), HEAD `60e5343e` |
+| Live deployment (Onyx testnet) | `https://latest.testnets.gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2` | ✅ Live — redeployed 2026-12-05 ~23:59 WAT with the review fixes, tx `2nbz96bDZ5PXazwb9flr0hz9dPg+ek2QWLIp4MR4BHs=` (height 1,652,964, gas 116,242,966, `success:true`); GetBountyCount = 0 at deploy; 5 bounties / 4 settlements, re-verified 2026-12-11 |
+| Frontend demo | `https://bountyrail-preshly90s-projects.vercel.app` | ✅ Live — HEAD `60e5343e` (2026-12-08 blueprint upgrades + Adena regression fix), re-verified live 2026-12-11 |
 | Demo video | `https://youtu.be/<id>` | ✅ Re-recorded 2026-12-08 (3m06.4s, 1920×1080) against the upgraded UI — file ready at `~/workspace/your_files/bountyrail-demo-video.mp4`; YouTube upload is the user's step, link once uploaded |
 | Realm source | `gno/r/bountyrail/` in the repo | ✅ Live |
 | Deployment runbook | `docs/DEPLOY_RUNBOOK.md` in the repo | ✅ Live |
@@ -164,16 +170,19 @@ The frontend makes it usable; it cannot override it.
 
 ## Figures used here (all verified, none invented)
 
-- Repo HEAD `e99c04e99b4d75400c37544d0eb2cbe220e1b71a` (2026-12-08
-  blueprint upgrades). Realm tests 52/52, frontend tests 133/133.
-- Live Onyx counts as of 2026-12-08 ~05:25 WAT (heights 1,704,323–
-  1,704,344): 5 bounties (4 paid, 1 open — #1, 15 GNOT), 4 submissions,
-  4 settlements, 2 disputes (both overturned); dev-2 Passport 4
-  completed / 10,000,000 ugnot earned.
+- Repo HEAD `60e5343e7f52354dbc63c5c7f02601571bfb4e54` (verified via
+  git ls-remote 2026-12-11; includes the 2026-12-08 blueprint upgrades
+  `e99c04e9` and the Adena regression fix). Realm tests 52/52,
+  frontend tests 138/138, re-tested 2026-12-11.
+- Live Onyx counts re-verified 2026-12-11 ~04:24 WAT via the activity
+  API (chain height 1,772,657, 31 events, latest the Bounty #5
+  settlement at height 1,704,344): 5 bounties (4 paid, 1 open — #1,
+  15 GNOT), 4 submissions, 4 settlements, 2 disputes (both
+  overturned); dev-2 Passport 4 completed / 10,000,000 ugnot earned.
 - Phase 8 probe chain: 65 bounties, 6 submissions, 3 settlements,
   2 disputes; dev A 2 completed / 2,000,000 ugnot earned.
 - Onyx: chain `onyx-1`, RPC `https://rpc.onyx.testnets.gno.land:443`
-  live at height 1,704,344 (2026-12-08), `catching_up: false`;
+  live at height 1,772,657 (2026-12-11), `catching_up: false`;
   block MaxGas 3,000,000,000.
 - Faucet: https://faucet.gno.land/ (Onyx faucet listed Available).
 - GnoScan: **not cited** — `gnoscan.com` is a parked domain; verifiable
