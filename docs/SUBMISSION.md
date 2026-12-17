@@ -1,19 +1,15 @@
-# BountyRail — DoraHacks submission draft (Gnome Tavern Hackathon)
+# BountyRail — DoraHacks submission (Gnome Tavern Hackathon)
 
-Status: **DRAFT — prepared 2026-12-05, updated 2026-12-11, not yet submitted.** The realm is
+Status: **SUBMITTED on DoraHacks on 2026-12-15.** Prepared 2026-12-05, updated 2026-12-17. The realm is
 proven live on local gnodev (Phases 1–8) and **DEPLOYED to Onyx testnet
 2026-12-05 ~22:26 WAT** — `gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2`,
 redeployed 2026-12-05 ~23:59 WAT with the post-deploy review fixes, tx
 `2nbz96bDZ5PXazwb9flr0hz9dPg+ek2QWLIp4MR4BHs=` (height 1,652,964,
 gas used 116,242,966, `success:true`). The frontend is **LIVE** at
-https://bountyrail-preshly90s-projects.vercel.app (HEAD `60e5343e`,
-2026-12-08 blueprint upgrades + Adena regression fix; re-verified live
-2026-12-11). The full lifecycle was proven on Onyx
+https://bountyrail-preshly90s-projects.vercel.app (2026-12-08 blueprint upgrades + Adena regression fix; re-verified live 2026-12-11 and 2026-12-17). The full lifecycle was proven on Onyx
 2026-12-06 and **re-verified 2026-12-08** (new bounties #4 happy path
 and #5 dispute path, settlements #3/#4, exact 1,000,000 ugnot each).
-The demo video is being re-recorded against the upgraded UI; the
-YouTube link below is filled in once it is uploaded. Nothing here
-claims a state that does not exist yet.
+The demo video v3 (3m13s) is uploaded at https://youtu.be/FPz3mImS-L8 .
 
 Submission deadline: **Fri 18 Dec 2026 01:00 UTC (02:00 WAT)**.
 Hackathon page: https://dorahacks.io/hackathon/gnome-tavern/detail
@@ -22,7 +18,7 @@ Hackathon page: https://dorahacks.io/hackathon/gnome-tavern/detail
 
 **BountyRail**
 
-## Short description (draft, 191 characters)
+## Short description (191 characters)
 
 > Decentralized contribution marketplace on Gno.land: funded bounties, verifiable submissions, reviewer approval, transparent escrow — and a Contribution Passport earned only from settled work.
 
@@ -78,7 +74,7 @@ The frontend makes it usable; it cannot override it.
   submissions, 4 settlements, 2 disputes; dev-2 Passport 4 completed
   / 10,000,000 ugnot earned.
 - 2026-12-08 blueprint upgrades (commit `e99c04e9`, in HEAD
-  `60e5343e`): wallet session controller (9-state model, establish
+  the submitted build): wallet session controller (9-state model, establish
   timeout, single-flight, account+network re-fetch), typed RPC
   outcomes with no catch-to-empty, transaction preflight + status
   stepper with paid-only-on-settlement, UI polish (dashboard cards,
@@ -123,10 +119,10 @@ The frontend makes it usable; it cannot override it.
 
 | Field | Value | Status |
 |---|---|---|
-| Public repo | https://github.com/Preshly90/bountyrail | ✅ Live (public, MIT), HEAD `60e5343e` |
+| Public repo | https://github.com/Preshly90/bountyrail | ✅ Live (public, MIT) |
 | Live deployment (Onyx testnet) | `https://latest.testnets.gno.land/r/g1atj4xx3l7snwlhvqkmlclk0ua6vmsqxa0cd6n6/bountyrailv2` | ✅ Live — redeployed 2026-12-05 ~23:59 WAT with the review fixes, tx `2nbz96bDZ5PXazwb9flr0hz9dPg+ek2QWLIp4MR4BHs=` (height 1,652,964, gas 116,242,966, `success:true`); GetBountyCount = 0 at deploy; 5 bounties / 4 settlements, re-verified 2026-12-11 |
-| Frontend demo | `https://bountyrail-preshly90s-projects.vercel.app` | ✅ Live — HEAD `60e5343e` (2026-12-08 blueprint upgrades + Adena regression fix), re-verified live 2026-12-11 |
-| Demo video | `https://youtu.be/<id>` | ✅ Re-recorded 2026-12-08 (3m06.4s, 1920×1080) against the upgraded UI — file ready at `~/workspace/your_files/bountyrail-demo-video.mp4`; YouTube upload is the user's step, link once uploaded |
+| Frontend demo | `https://bountyrail-preshly90s-projects.vercel.app` | ✅ Live (2026-12-08 blueprint upgrades + Adena regression fix), re-verified live 2026-12-11 and 2026-12-17 |
+| Demo video | https://youtu.be/FPz3mImS-L8 | ✅ Video v3 (3m13s), uploaded 2026-12-12 |
 | Realm source | `gno/r/bountyrail/` in the repo | ✅ Live |
 | Deployment runbook | `docs/DEPLOY_RUNBOOK.md` in the repo | ✅ Live |
 
@@ -165,14 +161,13 @@ The frontend makes it usable; it cannot override it.
 | Onyx testnet deployment | ✅ Live since 2026-12-05 (bountyrailv2) |
 | Full lifecycle on Onyx (create→fund→open→submit→approve→release) | ✅ Proven 2026-12-06; re-verified 2026-12-08 (bounties #4/#5, settlements #3/#4) |
 | Frontend demo on Vercel | ✅ Live — https://bountyrail-preshly90s-projects.vercel.app |
-| Demo video (required) | ✅ Re-recorded 2026-12-08 (3m06.4s) against the upgraded UI; YouTube upload is the user's step |
-| DoraHacks submission | ⏳ After video — user step |
+| Demo video (required) | ✅ Video v3 (3m13s) uploaded: https://youtu.be/FPz3mImS-L8 |
+| DoraHacks submission | ✅ Submitted 2026-12-15 |
 
 ## Figures used here (all verified, none invented)
 
-- Repo HEAD `60e5343e7f52354dbc63c5c7f02601571bfb4e54` (verified via
-  git ls-remote 2026-12-11; includes the 2026-12-08 blueprint upgrades
-  `e99c04e9` and the Adena regression fix). Realm tests 52/52,
+- The submitted build includes the 2026-12-08 blueprint upgrades
+  `e99c04e9` and the Adena regression fix. Realm tests 52/52,
   frontend tests 138/138, re-tested 2026-12-11.
 - Live Onyx counts re-verified 2026-12-11 ~04:24 WAT via the activity
   API (chain height 1,772,657, 31 events, latest the Bounty #5
